@@ -4,7 +4,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="/hackerearth_logo.png" />
-    <title>ContentPulse</title>
+    <meta name="color-scheme" content="light dark" />
+    <title>Content Pulse</title>
+    <script>
+      // Apply the theme before first paint (stored choice, else the OS), so
+      // there is no light flash in dark mode and theme.css needs no
+      // prefers-color-scheme copy of its values.
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem("contentops-theme"); } catch (e) {}
+        if (t !== "light" && t !== "dark") {
+          t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.setAttribute("data-theme", t);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,5 +1,5 @@
 import { RankedBars } from "./RankedBars";
-import { hours } from "./EffortDrilldown";
+import { duration as hours, num, pct } from "../format";
 import type { AreaByMember } from "../types";
 
 /** Each stream, and who spent the time inside it.
@@ -23,8 +23,8 @@ export function StreamSplit({ streams }: { streams: AreaByMember[] }) {
             <div className="stream-total">
               <span className="mono">{hours(stream.effort_minutes)}</span>
               <span className="muted">
-                {stream.tasks.toLocaleString()} ticket{stream.tasks === 1 ? "" : "s"}
-                {total ? ` · ${Math.round((stream.effort_minutes / total) * 100)}% of all effort` : ""}
+                {num(stream.tasks)} ticket{stream.tasks === 1 ? "" : "s"}
+                {total ? ` · ${pct(stream.effort_minutes / total)} of all effort` : ""}
               </span>
             </div>
           </header>

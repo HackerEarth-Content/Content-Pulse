@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { commitDate, dmy } from "../format";
+import { Icon } from "./Icon";
 
 /** A date input that reads and writes dd/mm/yyyy.
  *
@@ -22,6 +23,7 @@ export function DateField({
   className = "field",
   id: providedId,
   ariaLabel,
+  required = false,
 }: {
   value: string;
   onChange: (iso: string) => void;
@@ -31,6 +33,8 @@ export function DateField({
   className?: string;
   id?: string;
   ariaLabel?: string;
+  /** An empty value is rejected: the old date comes back instead of a blank box. */
+  required?: boolean;
 }) {
   const generated = useId();
   const id = providedId ?? generated;
@@ -55,6 +59,11 @@ export function DateField({
    * picker, rewrote the URL and flipped the selected preset from "Last 7 days"
    * to a custom range on a click that changed nothing. */
   const commit = (raw: string) => {
+    if (required && !raw.trim()) {
+      setText(value ? dmy(value) : "");
+      setBad(false);
+      return;
+    }
     const { iso, changed, invalid } = commitDate(raw, value, min, max);
     setBad(invalid);
     // Keep what they typed when it's invalid: snapping back to the old value
@@ -66,6 +75,16 @@ export function DateField({
     if (changed) onChange(iso);
   };
 
+  const why = !bad
+    ? null
+    : min && max
+      ? `Use dd/mm/yyyy, between ${dmy(min)} and ${dmy(max)}.`
+      : min
+        ? `Use dd/mm/yyyy, on or after ${dmy(min)}.`
+        : max
+          ? `Use dd/mm/yyyy, on or before ${dmy(max)}.`
+          : "Use dd/mm/yyyy.";
+
   return (
     <span className="datefield">
       <input
@@ -76,6 +95,7 @@ export function DateField({
         placeholder="dd/mm/yyyy"
         aria-label={ariaLabel ?? label}
         aria-invalid={bad || undefined}
+        aria-describedby={bad ? `${id}-why` : undefined}
         onChange={(e) => setText(e.target.value)}
         onBlur={(e) => commit(e.target.value)}
         onKeyDown={(e) => {
@@ -95,6 +115,7 @@ export function DateField({
         min={min}
         max={max}
         onChange={(e) => {
+          if (required && !e.target.value) return;
           setText(e.target.value ? dmy(e.target.value) : "");
           setBad(false);
           // Same guard as `commit`: the picker fires on open in some browsers,
@@ -119,11 +140,13 @@ export function DateField({
           }
         }}
       >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
-             strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-          <path d="M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z" />
-        </svg>
+        <Icon name="calendar" size={14} />
       </button>
+      {why ? (
+        <span className="field-error datefield-why" id={`${id}-why`} role="alert">
+          {why}
+        </span>
+      ) : null}
     </span>
   );
 }

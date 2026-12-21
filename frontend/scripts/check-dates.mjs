@@ -36,7 +36,7 @@ try {
 // says otherwise — and the emitted file uses ESM `export`.
 writeFileSync(join(out, "package.json"), '{"type":"module"}');
 
-const { dmy, fromDmy, commitDate } = await import(pathToFileURL(join(out, "format.js")).href);
+const { dmy, fromDmy, commitDate, parseApiDate, duration, dayMon, monYear, dmyTime, teamToday, setTeamToday, addDays, weekStart, relativeTime, pct, num } = await import(pathToFileURL(join(out, "format.js")).href);
 
 let failures = 0;
 const eq = (what, got, want) => {
@@ -112,6 +112,44 @@ console.log("\nround trip");
 for (const iso of ["2026-01-01", "2026-08-10", "2028-02-29", "2025-12-31"]) {
   eq(`${iso} survives a round trip`, fromDmy(dmy(iso)), iso);
 }
+
+console.log("\nparseApiDate — offset-less timestamps are UTC");
+eq("naive timestamp is UTC", parseApiDate("2026-08-10T14:30:00").toISOString(), "2026-08-10T14:30:00.000Z");
+eq("Z kept", parseApiDate("2026-08-10T14:30:00Z").toISOString(), "2026-08-10T14:30:00.000Z");
+eq("offset honoured", parseApiDate("2026-08-10T20:00:00+05:30").toISOString(), "2026-08-10T14:30:00.000Z");
+eq("space separator", parseApiDate("2026-08-10 14:30:00").toISOString(), "2026-08-10T14:30:00.000Z");
+eq("bare date is UTC midnight", parseApiDate("2026-08-10").toISOString(), "2026-08-10T00:00:00.000Z");
+eq("garbage is null", parseApiDate("nope"), null);
+eq("dmyTime renders in IST", dmyTime("2026-08-10T20:00:00"), "11/08/2026, 01:30");
+eq("dmyTime midnight is 00, not 24", dmyTime("2026-08-09T18:30:00Z"), "10/08/2026, 00:00");
+
+console.log("\nteamToday — the team's calendar date, not the browser's");
+eq("19:00 UTC is already tomorrow in IST", teamToday(new Date("2026-08-10T19:00:00Z")), "2026-08-11");
+eq("18:00 UTC is still today in IST", teamToday(new Date("2026-08-10T18:00:00Z")), "2026-08-10");
+setTeamToday("2001-01-01");
+eq("server team_today wins while it's current", teamToday(), "2001-01-01");
+eq("...but not for a different instant", teamToday(new Date("2026-08-10T18:00:00Z")), "2026-08-10");
+setTeamToday(null);
+
+console.log("\nduration — one effort formatter");
+eq("90 minutes", duration(90), "1h 30m");
+eq("120 minutes", duration(120), "2h");
+eq("45 minutes", duration(45), "45m");
+eq("zero", duration(0), "0m");
+eq("null is a dash", duration(null), "—");
+eq("big totals drop minutes", duration(6000 + 30), "101h");
+
+console.log("\nvocabulary");
+eq("dayMon", dayMon("2026-08-01"), "1 Aug");
+eq("monYear", monYear("2026-08"), "Aug 2026");
+eq("addDays across a month", addDays("2026-01-31", 1), "2026-02-01");
+eq("addDays backwards across a year", addDays("2026-01-01", -1), "2025-12-31");
+eq("weekStart of a Sunday", weekStart("2026-08-16"), "2026-08-10");
+eq("weekStart of a Monday", weekStart("2026-08-10"), "2026-08-10");
+eq("relativeTime ticks with now", relativeTime("2026-08-10T10:00:00Z", Date.parse("2026-08-10T10:05:00Z")), "5m ago");
+eq("relativeTime of naive UTC", relativeTime("2026-08-10T10:00:00", Date.parse("2026-08-10T12:00:00Z")), "2h ago");
+eq("pct", pct(0.425), "43%");
+eq("num uses en-IN grouping", num(1234567), "12,34,567");
 
 rmSync(out, { recursive: true, force: true });
 console.log(failures === 0 ? "\nAll date checks passed.\n" : `\n${failures} failed.\n`);

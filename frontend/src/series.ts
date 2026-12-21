@@ -3,7 +3,10 @@
  * A quarter is ~92 daily points. Rendering one bar per day gives an unreadable
  * axis and a wall of hairlines, so long ranges roll up to weeks or months. The
  * backend always returns zero-filled days, so grouping here is exact — no
- * missing dates to interpolate. */
+ * missing dates to interpolate. All arithmetic is on ISO strings (format.ts),
+ * never the browser's local clock. */
+
+import { addDays, dayMon, monYear, weekStart } from "./format";
 
 export type Bucket = "day" | "week" | "month";
 
@@ -16,15 +19,21 @@ export function bucketFor(from: string, to: string): Bucket {
   return "month";
 }
 
-/** Monday-anchored, matching the backend's WEEK_START. */
+/** Monday-anchored weeks, matching the backend's WEEK_START. */
 export function bucketKey(iso: string, bucket: Bucket): string {
-  if (bucket === "day") return iso;
-  const d = new Date(`${iso}T00:00:00`);
-  if (bucket === "month") {
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
+  if (bucket === "day") return iso.slice(0, 10);
+  if (bucket === "month") return `${iso.slice(0, 7)}-01`;
+  return weekStart(iso);
+}
+
+/** Every bucket between `from` and `to`, so an empty column still shows. */
+export function bucketKeys(from: string, to: string, bucket: Bucket): string[] {
+  const keys: string[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    const k = bucketKey(d, bucket);
+    if (keys[keys.length - 1] !== k) keys.push(k);
   }
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  return d.toLocaleDateString("en-CA");
+  return keys;
 }
 
 /** Sums `keys` across each bucket, keeping the bucket's first date as `date`. */
@@ -49,10 +58,7 @@ export function groupSeries<T extends { date: string }>(
   return [...out.values()];
 }
 
-export function bucketTick(iso: string, bucket: Bucket): string {
-  const d = new Date(`${iso}T00:00:00`);
-  if (bucket === "month") return d.toLocaleDateString(undefined, { month: "short", year: "2-digit" });
-  return d.toLocaleDateString(undefined, { day: "2-digit", month: "short" });
-}
+export const bucketTick = (iso: string, bucket: Bucket): string =>
+  bucket === "month" ? monYear(iso) : dayMon(iso);
 
-export const bucketNoun = (b: Bucket) => (b === "day" ? "day" : b === "week" ? "week" : "month");
+export const bucketNoun = (b: Bucket) => b;

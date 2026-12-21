@@ -11,12 +11,11 @@ import {
 } from "recharts";
 import { Link } from "react-router-dom";
 import { api } from "../api";
-import { AXIS as CHART_AXIS, TOOLTIP } from "../charts";
+import { ACTIVE_DOT, AXIS as CHART_AXIS, LINE_CURSOR, SERIES, SIGNAL, TOOLTIP } from "../charts";
 import { Donut } from "../components/Donut";
 import { RankedBars } from "../components/RankedBars";
 import { Async, Card, SectionHeading, StatTile } from "../components/ui";
 import { hours, mins, num, pct } from "../format";
-import { mergeAssessments } from "./Requests";
 import { bucketFor, bucketNoun, bucketTick, groupSeries } from "../series";
 import { useApi } from "../hooks/useApi";
 import { rangeQuery, type Range } from "../hooks/usePeriod";
@@ -26,7 +25,8 @@ const AXIS = CHART_AXIS;
 // Content Tasks, Creation and Review, and TCE Subtask are internal work
 // buckets, not the requester-facing work types this breakdown is for.
 const EXCLUDED_PIPELINES = ["content_task", "creation_and_review", "tce_subtask"];
-const STAGE_COLORS = { open: "var(--accent-blue)", in_progress: "var(--accent-yellow)", blocked: "var(--accent-red)" } as const;
+// Open is idle (grey), in progress is moving (blue), blocked needs attention (orange).
+const STAGE_COLORS = { open: "var(--text-muted)", in_progress: "var(--series-1)", blocked: "var(--state-warning)" } as const;
 
 export function Overview({ range }: { range: Range }) {
   const p = { from: range.from, to: range.to };
@@ -79,7 +79,7 @@ export function Overview({ range }: { range: Range }) {
               sub={`${s.closed} of ${s.tasks} done`}
               accent="var(--accent-aqua)"
             />
-            <StatTile label="In progress" value={num(s.in_progress)} sub={`${s.open} still open`} accent="var(--accent-yellow)" />
+            <StatTile label="In progress" value={num(s.in_progress)} sub={`${s.open} still open`} accent="var(--series-1)" />
             <StatTile label="Blocked" value={num(s.blocked)} accent="var(--accent-red)" />
             <StatTile
               label="Effort logged"
@@ -120,7 +120,7 @@ export function Overview({ range }: { range: Range }) {
           <Async loading={areas.loading} error={areas.error} data={areas.data}>
             {(list) => (
               <RankedBars
-                items={mergeAssessments(list).map((a) => ({ key: a.area, label: a.label,
+                items={list.map((a) => ({ key: a.area, label: a.label,
                                           value: a.effort_minutes, sub: `${a.tasks} tickets` }))}
                 format={(n) => mins(n)}
               />
@@ -148,16 +148,18 @@ export function Overview({ range }: { range: Range }) {
                 <YAxis tickLine={false} axisLine={false} {...AXIS} allowDecimals={false} />
                 <Tooltip
                   contentStyle={TOOLTIP}
+                  cursor={LINE_CURSOR}
                   labelFormatter={(d) => bucketTick(String(d), bucket)}
                 />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
-                <Bar dataKey="tasks" name="Tasks" fill="var(--accent-blue)" radius={[3, 3, 0, 0]} maxBarSize={26} />
+                <Bar dataKey="tasks" name="Tasks" fill={SERIES[0]} radius={[3, 3, 0, 0]} maxBarSize={26} />
                 <Line
                   dataKey="closed"
                   name="Closed"
-                  stroke="var(--accent-aqua)"
+                  stroke={SIGNAL}
                   strokeWidth={2}
                   dot={false}
+                  activeDot={ACTIVE_DOT}
                   type="monotone"
                 />
               </ComposedChart>

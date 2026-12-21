@@ -1,9 +1,13 @@
-import { useState } from "react";
-import { ApiError, api } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, errorMessage } from "../api";
 import { RichText } from "../components/RichText";
-import { Banner, SectionHeading, Skeleton } from "../components/ui";
+import { Banner, Button, PageHeader, Segmented, Skeleton, useToast } from "../components/ui";
+import { PeriodStepper } from "../components/PeriodStepper";
+import "../styles/analytics.css";
 import { isBlankHtml } from "../richtext";
-import { useApi } from "../hooks/useApi";
+import { dmy } from "../format";
+import { mutate, useApi } from "../hooks/useApi";
+import { useUrlState } from "../hooks/useUrlState";
 import type { CurrentUser, WeeklyPlanItem, WeeklyPlanStatus } from "../types";
 
 const STATUS_LABEL: Record<WeeklyPlanStatus, string> = {
@@ -12,341 +16,295 @@ const STATUS_LABEL: Record<WeeklyPlanStatus, string> = {
   blocked: "Blocked",
   completed: "Completed",
 };
-// Existing ticket statuses already have pill colours (open/in_progress/blocked/closed) —
-// reused here rather than inventing a second colour set for an equivalent meaning.
+// Ticket pill colours already exist for the same meanings.
 const PILL_KEY: Record<WeeklyPlanStatus, string> = {
   yet_to_start: "open", in_progress: "in_progress", blocked: "blocked", completed: "closed",
 };
 // `yet_to_start` is a creation-only default — never a settable target again.
-const SETTABLE_STATUSES: WeeklyPlanStatus[] = ["in_progress", "blocked", "completed"];
+const SETTABLE: WeeklyPlanStatus[] = ["in_progress", "blocked", "completed"];
+const UNDO_MS = 6000;
 
-function istNow(): Date {
-  return new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-}
-function mondayOf(d: Date): string {
-  const back = (d.getDay() + 6) % 7; // Mon=0 .. Sun=6
-  const m = new Date(d);
-  m.setDate(d.getDate() - back);
-  return m.toLocaleDateString("en-CA");
-}
-/** A `<input type="date">` value ("YYYY-MM-DD") snapped to that week's Monday.
- * Built from the y/m/d components rather than `new Date(v)` — the latter
- * parses as UTC midnight, which `getDay()` then reads back a day off in any
- * timezone behind UTC. */
-function mondayOfInputValue(v: string): string {
-  const [y, m, d] = v.split("-").map(Number);
-  return mondayOf(new Date(y, m - 1, d));
-}
-const isFriday = () => istNow().getDay() === 5;
 const initial = (name: string) => (name.slice(0, 1) || "?").toUpperCase();
+const escapeHtml = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-type AddWindow = "monday" | "friday" | "closed";
+const WEEKS_BACK = 26;
 
-/** New items only: open all day Monday (files the week) and all day Friday
- * (adds anything unplanned) — matches the backend's day-only guard in
- * services/weekly_plan.py. Status changes (below) aren't gated by this at
- * all — they're open the whole week. An admin override (e.g. Monday was a
- * holiday) stands in for either day until it self-expires at midnight. */
-function addWindowNow(overridePhase: "monday" | "friday" | null): { window: AddWindow; hint: string } {
-  const day = istNow().getDay();
-  const overrideHint = "Opened early by an admin — new items open now.";
-  if (day === 1) return { window: "monday", hint: "New items open all day today." };
-  if (day === 5) return { window: "friday", hint: "New items open all day today." };
-  if (overridePhase === "monday" || overridePhase === "friday") {
-    return { window: overridePhase, hint: overrideHint };
-  }
-  if (day === 6 || day === 0) return { window: "closed", hint: "New items open Monday." };
-  return { window: "closed", hint: "New items open Friday." };
+/** Mondays from `monday` back WEEKS_BACK weeks, newest first, built in UTC so
+ * no timezone can shift the day. */
+function recentMondays(monday: string): string[] {
+  const [y, m, d] = monday.split("-").map(Number);
+  return Array.from({ length: WEEKS_BACK }, (_, i) =>
+    new Date(Date.UTC(y, m - 1, d - 7 * i)).toISOString().slice(0, 10));
 }
 
+const weekLabel = (w: string, i: number) =>
+  i === 0 ? "This week" : i === 1 ? "Last week" : `Week of ${dmy(w)}`;
+
+type Key = readonly (string | number | null)[];
+
+/** Filed Monday, reported Friday. Every edit lands on screen at once and
+ * saves in the background; a failure puts it back and says why. */
 export function WeeklyPlan({ me }: { me: CurrentUser["member"] }) {
   const isLead = me?.role === "admin" || me?.role === "manager";
-  const members = useApi(() => (isLead ? api.members() : Promise.resolve([])), [isLead]);
-  const [memberId, setMemberId] = useState<number | "all" | null>(null);
-  const viewingAll = isLead && memberId === "all";
-  const who = viewingAll ? null : (memberId as number | null) ?? me?.id ?? null;
-  const viewingSelf = !viewingAll && who === me?.id;
+  const isAdmin = me?.role === "admin";
+  const win = useApi(() => api.weeklyPlanWindow(), [], { key: "weekly-plan-window", staleMs: 60_000 });
+  const members = useApi(() => api.members(), [], { key: "members", enabled: isLead, staleMs: 5 * 60_000 });
 
-  // Leads aren't pinned to the current week — anyone else still only ever
-  // has their own week to look at, so there's nothing for them to pick.
-  const [week, setWeek] = useState(() => mondayOf(istNow()));
-  const override = useApi(() => api.weeklyPlanOverride(), []);
-  const overridePhase = override.data?.phase ?? null;
-  const { window: addWindow, hint } = addWindowNow(overridePhase);
-  const achievementsOpen = isFriday() || overridePhase === "friday";
+  const thisWeek = win.data?.week_start ?? "";
+  const [weekParam, setWeekParam] = useUrlState<string>("week", "");
+  const [memberParam, setMemberParam] = useUrlState<string>("member", "");
+  const weeks = thisWeek ? recentMondays(thisWeek) : [];
+  const week = (weeks.includes(weekParam) && weekParam) || thisWeek;
+  const viewingAll = isLead && memberParam === "all";
+  const who = viewingAll ? null : (isLead && Number(memberParam)) || me?.id || null;
+  const isThisWeek = week === thisWeek;
+  const viewingSelf = !viewingAll && who === me?.id && isThisWeek;
 
+  const key: Key = ["weekly-plan", week, viewingAll ? "all" : who];
   const items = useApi(
-    () => {
-      if (viewingAll) return api.weeklyPlan(week, undefined);
-      return who ? api.weeklyPlan(week, isLead ? who : undefined) : Promise.resolve([]);
-    },
-    [viewingAll, who, week, isLead]
+    () => api.weeklyPlan(week, viewingAll || !isLead ? undefined : who ?? undefined),
+    [week, viewingAll, who, isLead],
+    { key, enabled: Boolean(week) && (viewingAll || who !== null), keepPreviousData: true }
   );
 
   if (!me) {
-    return (
-      <Banner tone="warn">
-        Your account isn't linked to a team member, so there's no weekly plan to file.
-      </Banner>
-    );
+    return <Banner tone="warn">Your account isn't linked to a team member, so there's no weekly plan to file.</Banner>;
   }
+
+  const canAdd = viewingSelf && Boolean(win.data?.can_add);
+  const canReview = viewingSelf && Boolean(win.data?.can_review);
+  const lead = !viewingSelf
+    ? isAdmin
+      ? "Viewing another week or person. As an admin you can change any item's status."
+      : !isThisWeek
+        ? "A past week. Read only."
+        : viewingAll ? "The whole team's week. Read only." : "Someone else's week. Read only."
+    : canAdd
+      ? "Add what you're picking up this week. Status can change any day; achievements open on Friday."
+      : canReview
+        ? "It's Friday: record what came of each item."
+        : "New items open on Monday and Friday. Status can change any day.";
 
   return (
     <>
-      <SectionHeading
-        title="Weekly plan"
-        color="var(--accent-aqua)"
-        action={
-          isLead ? (
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                type="date" className="field" style={{ width: "auto" }}
-                value={week} onChange={(e) => setWeek(mondayOfInputValue(e.target.value))}
-                aria-label="Week"
-              />
+      <PageHeader title="Weekly plan" lead={lead} />
+      {week ? (
+        <PeriodStepper
+          noun="week"
+          value={week}
+          display={weekLabel(week, weeks.indexOf(week))}
+          options={weeks.map((w, i) => ({ value: w, label: weekLabel(w, i) }))}
+          onChange={(w) => setWeekParam(w === thisWeek ? null : w)}
+        >
+          {isLead ? (
               <select
-                className="field" style={{ width: "auto" }}
+                className="field"
                 value={viewingAll ? "all" : who ?? ""}
-                onChange={(e) => setMemberId(e.target.value === "all" ? "all" : Number(e.target.value))}
-                aria-label="Member"
+                onChange={(e) => setMemberParam(e.target.value === String(me.id) ? null : e.target.value)}
+                aria-label="Whose plan"
               >
-                <option value="all">All members</option>
+                <option value="all">Everyone</option>
                 {(members.data ?? []).map((m) => (
                   <option key={m.id} value={m.id}>{m.display_name}</option>
                 ))}
               </select>
-            </div>
-          ) : null
-        }
-      />
-      <p className="tab-blurb">
-        Filed Monday morning, reported Friday afternoon.{" "}
-        {viewingSelf ? hint : viewingAll ? "Viewing the whole team — read only." : "Viewing another member — read only."}
-      </p>
+          ) : null}
+        </PeriodStepper>
+      ) : null}
 
-      {/* Not <Async>: it treats an empty array as "nothing to show" and skips
-          rendering children entirely — but the Add-item button has to show
-          on a fresh Monday with zero items yet, not just once something exists. */}
-      {items.loading ? (
+      {win.error ? <Banner tone="error">{win.error.message}</Banner> : null}
+      {items.loading || !week ? (
         <Skeleton />
       ) : items.error ? (
-        <Banner tone="error">{items.error.message}</Banner>
+        <Banner tone="error" action={<Button size="sm" onClick={items.reload}>Try again</Button>}>
+          {items.error.message}
+        </Banner>
       ) : (
-        <WeeklyPlanTable
-          items={items.data ?? []}
-          editable={viewingSelf}
-          addWindow={addWindow}
-          achievementsOpen={achievementsOpen}
-          monday={week}
-          meName={me.display_name}
-          onChange={items.reload}
-        />
+        <div className="wp-list">
+          {(items.data ?? []).map((item) => (
+            <PlanItem key={item.id} item={item} cacheKey={key} editable={viewingSelf}
+                      canSetStatus={viewingSelf || isAdmin}
+                      canReword={canAdd} canReview={canReview} />
+          ))}
+          {(items.data ?? []).length === 0 && !canAdd ? (
+            <p className="muted">Nothing planned for this week.</p>
+          ) : null}
+          {canAdd ? <AddItem week={week} cacheKey={key} meId={me.id} meName={me.display_name} /> : null}
+        </div>
       )}
     </>
   );
 }
 
-function WeeklyPlanTable({
-  items, editable, addWindow, achievementsOpen, monday, meName, onChange,
-}: {
-  items: WeeklyPlanItem[];
-  editable: boolean;
-  addWindow: AddWindow;
-  achievementsOpen: boolean;
-  monday: string;
-  meName: string;
-  onChange: () => void;
-}) {
-  const [adding, setAdding] = useState(false);
+let tempId = -1;
 
-  return (
-    <div className="table-scroll day-table wp-table">
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Action / item</th>
-            <th>Achievements</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((item) => (
-            <WeeklyPlanRow
-              key={item.id}
-              item={item}
-              editable={editable}
-              achievementsOpen={achievementsOpen}
-              onChange={onChange}
-            />
-          ))}
-          {items.length === 0 && !adding ? (
-            <tr>
-              <td colSpan={4} className="muted">Nothing planned for this week yet.</td>
-            </tr>
-          ) : null}
-          {editable && addWindow !== "closed" ? (
-            adding ? (
-              <AddItemRow
-                meName={meName}
-                monday={monday}
-                onAdded={onChange}
-                onDone={() => setAdding(false)}
-              />
-            ) : (
-              <tr>
-                <td colSpan={4}>
-                  <button className="btn btn-secondary wp-add-trigger" onClick={() => setAdding(true)}>
-                    + Add item
-                  </button>
-                </td>
-              </tr>
-            )
-          ) : null}
-        </tbody>
-      </table>
-    </div>
-  );
-}
+/** Always-visible input: Enter adds the item instantly and keeps focus for
+ * the next one. */
+function AddItem({ week, cacheKey, meId, meName }: { week: string; cacheKey: Key; meId: number; meName: string }) {
+  const toast = useToast();
+  const [text, setText] = useState("");
 
-function AddItemRow({
-  meName, monday, onAdded, onDone,
-}: { meName: string; monday: string; onAdded: () => void; onDone: () => void }) {
-  const [action, setAction] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<ApiError | null>(null);
-
-  async function add() {
-    if (isBlankHtml(action)) return;
-    setError(null);
-    setSaving(true);
-    try {
-      await api.createWeeklyPlanItem(monday, action);
-      onAdded();
-      onDone();
-    } catch (e) {
-      setError(e as ApiError);
-    } finally {
-      setSaving(false);
-    }
+  function add() {
+    const action = text.trim();
+    if (!action) return;
+    const html = escapeHtml(action);
+    const temp: WeeklyPlanItem = {
+      id: tempId--, member_id: meId, member: meName, week_start: week, action: html,
+      achievement: null, status: "yet_to_start", updated_at: new Date().toISOString(),
+    };
+    const send = () => {
+      mutate<WeeklyPlanItem[]>(cacheKey, (xs) => [...(xs ?? []), temp]);
+      api.createWeeklyPlanItem(week, html).then(
+        (saved) => mutate<WeeklyPlanItem[]>(cacheKey, (xs) => (xs ?? []).map((x) => (x.id === temp.id ? saved : x))),
+        (e) => {
+          mutate<WeeklyPlanItem[]>(cacheKey, (xs) => (xs ?? []).filter((x) => x.id !== temp.id));
+          toast.error(`Couldn't add "${action}": ${errorMessage(e)}`, { retry: send });
+        }
+      );
+    };
+    send();
+    setText("");
   }
 
   return (
-    <tr className="wp-row-editing">
-      <td className="strong">
-        <span className="wp-person">
-          <span className="wp-avatar" aria-hidden="true">{initial(meName)}</span>
-          {meName}
-        </span>
-      </td>
-      <td className="text">
-        <RichText value={action} onChange={setAction} placeholder="What are you picking up this week?" />
-        {error ? <Banner tone="error">{error.message}</Banner> : null}
-      </td>
-      <td className="text">
-        <span className="muted" title="Save this item first">Add it after saving</span>
-      </td>
-      <td>
-        <span className={`pill pill-${PILL_KEY.yet_to_start}`}>{STATUS_LABEL.yet_to_start}</span>
-        <div className="btn-row" style={{ marginTop: 6 }}>
-          <button className="btn btn-primary" disabled={saving || isBlankHtml(action)} onClick={add}>
-            {saving ? "Adding…" : "Add"}
-          </button>
-        </div>
-      </td>
-    </tr>
+    <form className="wp-add" onSubmit={(e) => { e.preventDefault(); add(); }}>
+      <input
+        className="field"
+        aria-label="New item"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder="What are you picking up this week? Press Enter to add"
+        autoComplete="off"
+      />
+      <Button variant="primary" type="submit" disabled={!text.trim()}>Add item</Button>
+    </form>
   );
 }
 
-function WeeklyPlanRow({
-  item, editable, achievementsOpen, onChange,
-}: { item: WeeklyPlanItem; editable: boolean; achievementsOpen: boolean; onChange: () => void }) {
-  const [status, setStatus] = useState<WeeklyPlanStatus>(item.status);
+function PlanItem({
+  item, cacheKey, editable, canSetStatus, canReword, canReview,
+}: { item: WeeklyPlanItem; cacheKey: Key; editable: boolean; canSetStatus: boolean; canReword: boolean; canReview: boolean }) {
+  const toast = useToast();
+  const saving = item.id < 0;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(item.action);
   const [achievement, setAchievement] = useState(item.achievement ?? "");
-  const [savingStatus, setSavingStatus] = useState(false);
-  const [savingAchievement, setSavingAchievement] = useState(false);
-  const [error, setError] = useState<ApiError | null>(null);
+  // Follow the server's copy unless the person is mid-edit.
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current) setAchievement(item.achievement ?? "");
+  }, [item.achievement]);
 
-  const statusOptions = Array.from(new Set([item.status, ...SETTABLE_STATUSES]));
-  const achievementChanged = achievement !== (item.achievement ?? "");
+  const replace = (next: WeeklyPlanItem | null) =>
+    mutate<WeeklyPlanItem[]>(cacheKey, (xs) =>
+      next === null ? (xs ?? []).filter((x) => x.id !== item.id) : (xs ?? []).map((x) => (x.id === item.id ? next : x)));
 
-  async function saveStatus(next: string) {
-    const s = next as WeeklyPlanStatus;
-    setStatus(s);
-    setError(null);
-    setSavingStatus(true);
-    try {
-      await api.patchWeeklyPlanItem(item.id, { status: s });
-      onChange();
-    } catch (e) {
-      setStatus(item.status);
-      setError(e as ApiError);
-    } finally {
-      setSavingStatus(false);
-    }
+  /** Optimistic PATCH: show `optimistic` now, the server's row when it
+   * answers, the original back (with a Retry) if it fails. */
+  function patch(body: { status?: string; achievement?: string; action?: string }, optimistic: WeeklyPlanItem, what: string) {
+    replace(optimistic);
+    api.patchWeeklyPlanItem(item.id, body).then(replace, (e) => {
+      replace(item);
+      toast.error(`Couldn't save ${what}: ${errorMessage(e)}`, { retry: () => patch(body, optimistic, what) });
+    });
   }
 
-  async function saveAchievement() {
-    setError(null);
-    setSavingAchievement(true);
-    try {
-      await api.patchWeeklyPlanItem(item.id, { achievement });
-      onChange();
-    } catch (e) {
-      setError(e as ApiError);
-    } finally {
-      setSavingAchievement(false);
-    }
+  function remove() {
+    // Gone from the screen now; the DELETE goes out once the undo window has
+    // passed, so Undo needs no second request.
+    replace(null);
+    let undone = false;
+    const timer = setTimeout(() => {
+      if (undone) return;
+      api.deleteWeeklyPlanItem(item.id).catch((e) => {
+        mutate<WeeklyPlanItem[]>(cacheKey, (xs) => [...(xs ?? []), item].sort((a, b) => a.id - b.id));
+        toast.error(`Couldn't delete: ${errorMessage(e)}`);
+      });
+    }, UNDO_MS);
+    toast.show({
+      tone: "success",
+      message: "Item deleted",
+      duration: UNDO_MS,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          undone = true;
+          clearTimeout(timer);
+          mutate<WeeklyPlanItem[]>(cacheKey, (xs) => [...(xs ?? []), item].sort((a, b) => a.id - b.id));
+        },
+      },
+    });
   }
+
+  function saveAction() {
+    setEditing(false);
+    if (isBlankHtml(draft) || draft === item.action) return setDraft(item.action);
+    patch({ action: draft }, { ...item, action: draft }, "the item");
+  }
+
+  function saveAchievement(e: React.FocusEvent) {
+    // Focus moving inside the editor (e.g. its toolbar) isn't leaving it.
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    focused.current = false;
+    if (achievement === (item.achievement ?? "")) return;
+    patch({ achievement }, { ...item, achievement: isBlankHtml(achievement) ? null : achievement }, "the achievement");
+  }
+
+  const statusChoices = item.status === "yet_to_start" ? (["yet_to_start", ...SETTABLE] as WeeklyPlanStatus[]) : SETTABLE;
 
   return (
-    <tr>
-      <td className="strong">
+    <article className={`card wp-item${saving ? " is-saving" : ""}`}>
+      <header className="wp-item-head">
         <span className="wp-person">
           <span className="wp-avatar" aria-hidden="true">{initial(item.member)}</span>
           {item.member}
         </span>
-      </td>
-      <td className="text"><RichText value={item.action} readOnly /></td>
-      <td className="text">
-        {editable && achievementsOpen ? (
-          <>
-            <RichText value={achievement} onChange={setAchievement} placeholder="What came of it?" />
-            {achievementChanged ? (
-              <button
-                className="btn btn-secondary" style={{ marginTop: 6 }}
-                disabled={savingAchievement} onClick={saveAchievement}
-              >
-                {savingAchievement ? "Saving…" : "Save"}
-              </button>
-            ) : null}
-          </>
-        ) : item.achievement ? (
-          <RichText value={item.achievement} readOnly />
-        ) : (
-          <span className="muted" title="Opens up on Friday">Locked until Friday</span>
-        )}
-      </td>
-      <td>
-        {editable ? (
-          <>
-            <select
-              className="field field-inline" value={status} disabled={savingStatus}
-              aria-label={`Status for ${item.member}'s item`}
-              onChange={(e) => saveStatus(e.target.value)}
-            >
-              {statusOptions.map((s) => (
-                <option key={s} value={s}>{STATUS_LABEL[s]}</option>
-              ))}
-            </select>
-            {error ? (
-              <div className="hint" style={{ color: "var(--status-critical)" }}>{error.message}</div>
-            ) : null}
-          </>
+        {canSetStatus && !saving ? (
+          <Segmented
+            label="Status"
+            items={statusChoices.map((s) => ({ value: s, label: STATUS_LABEL[s], disabled: s === "yet_to_start" }))}
+            value={item.status}
+            onChange={(s) => s !== item.status && patch({ status: s }, { ...item, status: s }, "the status")}
+          />
         ) : (
           <span className={`pill pill-${PILL_KEY[item.status]}`}>{STATUS_LABEL[item.status]}</span>
         )}
-      </td>
-    </tr>
+      </header>
+
+      <div className="wp-item-body">
+        {editing ? (
+          <div className="stack">
+            <RichText value={draft} onChange={setDraft} />
+            <div className="btn-row">
+              <Button size="sm" onClick={() => { setDraft(item.action); setEditing(false); }}>Cancel</Button>
+              <Button size="sm" variant="primary" onClick={saveAction} disabled={isBlankHtml(draft)}>Save item</Button>
+            </div>
+          </div>
+        ) : (
+          <RichText value={item.action} readOnly />
+        )}
+        {editable && canReword && !editing && !saving ? (
+          <div className="wp-item-actions">
+            <Button size="sm" variant="quiet" icon="edit" onClick={() => { setDraft(item.action); setEditing(true); }}>Edit</Button>
+            <Button size="sm" variant="quiet" icon="trash" onClick={remove}>Delete</Button>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="wp-achievement">
+        <span className="label">Achievement</span>
+        {editable && canReview && !saving ? (
+          // Saves when focus leaves the editor; no separate Save button.
+          <div onFocus={() => { focused.current = true; }} onBlur={saveAchievement}>
+            <RichText value={achievement} onChange={setAchievement} placeholder="What came of it? Saves when you click away." />
+          </div>
+        ) : item.achievement ? (
+          <RichText value={item.achievement} readOnly />
+        ) : (
+          <span className="muted">{editable ? "Opens on Friday." : "Not reported yet."}</span>
+        )}
+      </div>
+    </article>
   );
 }

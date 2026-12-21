@@ -1,5 +1,6 @@
 import { Link, useLocation } from "react-router-dom";
-import { shortDate } from "../format";
+import { dayMon } from "../format";
+import { Icon } from "./Icon";
 import type { State } from "../hooks/useApi";
 import type { CurrentUser, TodayStatus } from "../types";
 
@@ -24,7 +25,9 @@ export function TodayStrip({
   const iPlanned = t.you.planned;
   const iUpdated = t.you.updated;
 
-  const call = !me
+  // On leave: nothing is due, so no nag and no call to action (T6).
+  const onLeave = !!t.you.on_leave;
+  const call = !me || onLeave
     ? null
     : !iPlanned
       ? { to: "/my-day", label: "Plan your day", tone: "primary" as const }
@@ -32,18 +35,20 @@ export function TodayStrip({
         ? { to: "/my-day", label: "Log today's progress", tone: "primary" as const }
         : { to: "/my-day", label: "Open my day", tone: "secondary" as const };
 
-  const state = !me ? "none" : iUpdated ? "done" : iPlanned ? "planned" : "todo";
+  const state = !me || onLeave ? "none" : iUpdated ? "done" : iPlanned ? "planned" : "todo";
 
   // A holiday overrides the whole strip — nobody's plan is due, so the usual
   // nag and CTA would just be noise.
-  if (t.holiday) {
+  const holiday = t.you.holiday ?? t.holiday;
+  const todayIso = t.team_today ?? t.date;
+  if (holiday) {
     return (
       <section className="today-strip today-strip--holiday" aria-label="Today">
         <span className="today-dot today-dot--holiday" />
         <span className="today-mine">
-          <strong>🎉 {t.holiday}</strong> — no plan needed today.
+          <Icon name="sparkle" /> <strong>{holiday}</strong>: no plan needed today.
         </span>
-        {t.next_holiday && t.next_holiday.date !== t.date ? (
+        {t.next_holiday && t.next_holiday.date !== todayIso ? (
           <NextHoliday holiday={t.next_holiday} />
         ) : null}
       </section>
@@ -56,7 +61,11 @@ export function TodayStrip({
 
       <span className="today-mine">
         {!me ? (
-          <>Not linked to a team member — you can read, but not log work.</>
+          <>Not linked to a team member. You can read, but not log work.</>
+        ) : onLeave ? (
+          <>
+            <strong>On leave today.</strong> Nothing is due.
+          </>
         ) : iUpdated ? (
           <>
             <strong>You're done for today.</strong> Plan filed and updated.
@@ -103,9 +112,9 @@ export function TodayStrip({
 function NextHoliday({ holiday }: { holiday: { date: string; name: string } }) {
   return (
     <span className="today-holiday" title={`Next holiday: ${holiday.name}`}>
-      <span className="today-holiday-icon" aria-hidden="true">🗓️</span>
+      <span className="today-holiday-icon"><Icon name="calendar" /></span>
       <span>{holiday.name}</span>
-      <span className="mono">{shortDate(holiday.date)}</span>
+      <span className="mono">{dayMon(holiday.date)}</span>
     </span>
   );
 }

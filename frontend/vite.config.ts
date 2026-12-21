@@ -7,6 +7,18 @@ const target = process.env.VITE_API_PROXY_TARGET || "http://localhost:8000";
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        // Charts are heavy and only some routes use them: their own chunk,
+        // fetched with the first chart route and cached after.
+        manualChunks: {
+          recharts: ["recharts"],
+          react: ["react", "react-dom", "react-router-dom"],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: { "/api": { target, changeOrigin: true } },

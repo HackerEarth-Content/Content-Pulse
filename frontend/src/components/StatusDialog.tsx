@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { DateField } from "./DateField";
-import { ApiError, api } from "../api";
-import { statusLabel, today } from "../format";
+import { api, errorMessage } from "../api";
+import { statusLabel } from "../format";
 import type { Item, Status } from "../types";
-import { Banner } from "./ui";
+import { Button, Dialog, Field, Segmented, Select, TextArea, useConfirm, useToast } from "./ui";
 import { useApi } from "../hooks/useApi";
 
 /** A ticket earns its way through the workflow — it can't jump straight from
@@ -18,217 +18,211 @@ const ALLOWED_NEXT: Record<Status, Status[]> = {
   closed: [],
 };
 
-/** Moving a task through its workflow, with a mandatory note about *why* —
- * separate from the ticket's own Summary, which this dialog can also edit. */
+/** Moving a task through its workflow, with a mandatory note about *why*.
+ *
+ * Optimistic: Save closes the dialog at once and reports the new row through
+ * `onChange(item, false)`; the server's copy follows as `onChange(item, true)`.
+ * If the save fails the original comes back as `onChange(original, true)` and
+ * a toast offers Retry — nobody waits on a round trip to keep working.
+ * `onChange(null, true)` means the ticket was deleted. */
 export function StatusDialog({
   item,
   onClose,
-  onSaved,
+  onChange,
   canDelete = false,
 }: {
   item: Item;
   onClose: () => void;
-  onSaved: () => void;
-  // Deleting also cancels the linked Jira issue — irreversible enough that
-  // it's admin-only, not just gated on owning the ticket. The backend
-  // enforces this either way; hiding the button here is just not offering
-  // an action that would 403.
+  onChange: (item: Item | null, settled: boolean) => void;
   canDelete?: boolean;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const taskTypes = useApi(() => api.taskTypes(), []);
+  const toast = useToast();
+  const [confirm, confirmEl] = useConfirm();
+  const taskTypes = useApi(() => api.taskTypes(), [], { key: "task-types", staleMs: 5 * 60_000 });
   const [taskTypeId, setTaskTypeId] = useState(String(item.task_type_id));
   const [status, setStatus] = useState<Status>(item.status);
   const [summary, setSummary] = useState(item.notes ?? "");
   const [comment, setComment] = useState("");
-  const [dueAt, setDueAt] = useState(item.due_at ?? today());
+  // Blank when the ticket has no due date: a default of "today" used to be
+  // sent on every save, quietly giving undated tickets a deadline (F4).
+  const [dueAt, setDueAt] = useState(item.due_at ?? "");
   const [effort, setEffort] = useState(item.effort_minutes?.toString() ?? "");
-  const [error, setError] = useState<ApiError | null>(null);
-  const [saving, setSaving] = useState(false);
-
-  // <dialog showModal> gives focus trapping, Escape, and the backdrop for free.
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
 
   const statusChanged = status !== item.status;
   const nextOptions = [item.status, ...ALLOWED_NEXT[item.status]];
   const commentMissing = statusChanged && !comment.trim();
-  // Leaving in-progress is where time was actually spent — require it here,
-  // not at some vaguer "before you can close this" moment.
+  // Leaving in-progress is where time was actually spent — require it here.
   const effortMissing = item.status === "in_progress" && statusChanged && effort === "";
+  const dueChanged = dueAt !== (item.due_at ?? "");
 
   const nothingChanged =
     !statusChanged &&
     taskTypeId === String(item.task_type_id) &&
     summary === (item.notes ?? "") &&
-    dueAt === (item.due_at ?? today()) &&
+    !dueChanged &&
     effort === (item.effort_minutes?.toString() ?? "");
+  const dirty = !nothingChanged || comment.trim() !== "";
 
-  async function save() {
-    setError(null);
-    setSaving(true);
-    try {
-      await api.patchItem(item.id, {
-        status,
-        task_type_id: Number(taskTypeId),
-        notes: summary.trim() || null,
-        comment: comment.trim() || null,
-        due_at: dueAt || null,
-        effort_minutes: effort === "" ? null : Number(effort),
-      });
-      onSaved();
-      onClose();
-    } catch (e) {
-      setError(e as ApiError);
-    } finally {
-      setSaving(false);
-    }
+  function save() {
+    const body = {
+      status,
+      task_type_id: Number(taskTypeId),
+      notes: summary.trim() || null,
+      comment: comment.trim() || null,
+      ...(dueChanged ? { due_at: dueAt || null } : {}),
+      effort_minutes: effort === "" ? null : Number(effort),
+    };
+    const taskType = taskTypes.data?.find((t) => t.id === body.task_type_id)?.name ?? item.task_type;
+    const optimistic: Item = {
+      ...item,
+      status,
+      task_type_id: body.task_type_id,
+      task_type: taskType,
+      notes: body.notes,
+      due_at: dueChanged ? dueAt || null : item.due_at,
+      effort_minutes: body.effort_minutes,
+      // A linked ticket is about to be moved in Jira too.
+      jira_state: item.jira_issue_key ? "pending" : item.jira_state,
+    };
+    onChange(optimistic, false);
+    onClose();
+    const send = () =>
+      api.patchItem(item.id, body).then(
+        (saved) => {
+          onChange(saved, true);
+          if (statusChanged) toast.success(`Moved to ${statusLabel(status)}`);
+        },
+        (e) => {
+          onChange(item, true);
+          toast.error(`Couldn't save ${item.task_type}: ${errorMessage(e)}`, {
+            retry: () => {
+              onChange(optimistic, false);
+              void send();
+            },
+          });
+        }
+      );
+    void send();
   }
 
   async function remove() {
-    const warning = item.jira_issue_key
-      ? `Delete this ticket and cancel ${item.jira_issue_key} in Jira? This can't be undone.`
-      : "Delete this ticket? This can't be undone.";
-    if (!window.confirm(warning)) return;
-    setError(null);
-    setSaving(true);
-    try {
-      await api.deleteItem(item.id);
-      onSaved();
-      onClose();
-    } catch (e) {
-      setError(e as ApiError);
-      setSaving(false);
-    }
+    const ok = await confirm({
+      title: "Delete this ticket?",
+      message: item.jira_issue_key
+        ? `This also cancels ${item.jira_issue_key} in Jira. It can't be undone.`
+        : "This can't be undone.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    onChange(null, false);
+    onClose();
+    api.deleteItem(item.id).then(
+      () => {
+        onChange(null, true);
+        toast.success("Ticket deleted");
+      },
+      (e) => {
+        onChange(item, true);
+        toast.error(`Couldn't delete: ${errorMessage(e)}`);
+      }
+    );
   }
 
   return (
-    <dialog ref={ref} className="dialog" onClose={onClose} onCancel={onClose}>
-      <div className="dialog-head">
-        <div>
-          <div className="card-title">{item.task_type}</div>
-          <div className="card-sub">
-            {item.customer ? `${item.customer} · ` : ""}currently {statusLabel(item.status)}
-          </div>
-        </div>
-        <button className="section-action" onClick={onClose} aria-label="Close">
-          ✕
-        </button>
-      </div>
-
-      {error ? <Banner tone="error">{error.message}</Banner> : null}
-
-      <label className="label" htmlFor="dlg-task-type">Task type</label>
-      <select
-        id="dlg-task-type"
-        className="field"
-        value={taskTypeId}
-        onChange={(e) => setTaskTypeId(e.target.value)}
-      >
-        {(taskTypes.data ?? []).map((t) => (
-          <option key={t.id} value={t.id}>{t.name}</option>
-        ))}
-      </select>
-
-      {nextOptions.length > 1 ? (
+    <Dialog
+      open
+      onClose={onClose}
+      dirty={dirty}
+      title={item.task_type}
+      footer={
         <>
-          <label className="label" style={{ marginTop: 12 }}>Move to</label>
-          <div className="period-group" style={{ marginBottom: 12, width: "fit-content" }}>
-            {nextOptions.map((s) => (
-              <button
-                key={s}
-                className="period-btn"
-                aria-pressed={status === s}
-                onClick={() => setStatus(s)}
-              >
-                {statusLabel(s)}
-              </button>
-            ))}
-          </div>
+          <span className="muted">
+            {item.jira_issue_key ? `Syncs ${item.jira_issue_key}` : "Not linked to Jira"}
+          </span>
+          <span className="topbar-spacer" />
+          {canDelete ? (
+            <Button variant="secondary" danger onClick={remove}>Delete</Button>
+          ) : null}
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button
+            variant="primary"
+            type="submit"
+            form="status-dialog-form"
+            disabled={nothingChanged || commentMissing || effortMissing}
+          >
+            Save
+          </Button>
         </>
-      ) : (
-        <p className="hint" style={{ marginTop: 12 }}>Done is final — this can't move any further.</p>
-      )}
+      }
+    >
+      <form
+        id="status-dialog-form"
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!(nothingChanged || commentMissing || effortMissing)) save();
+        }}
+      >
+        <p className="muted">
+          {item.customer ? `${item.customer} · ` : ""}currently {statusLabel(item.status)}
+        </p>
 
-      <label className="label" htmlFor="dlg-due">
-        Due date
-      </label>
-      <DateField id="dlg-due" label="due date" value={dueAt} onChange={setDueAt} />
+        <Select label="Task type" value={taskTypeId} onChange={(e) => setTaskTypeId(e.target.value)}>
+          {(taskTypes.data ?? []).map((t) => (
+            <option key={t.id} value={t.id}>{t.name}</option>
+          ))}
+        </Select>
 
-      <label className="label" style={{ marginTop: 12 }} htmlFor="dlg-effort">
-        Effort (min) — total for this task, not an addition
-        {item.status === "in_progress" ? " *" : ""}
-      </label>
-      <input
-        id="dlg-effort"
-        className={`field${effortMissing ? " is-invalid" : ""}`}
-        type="number"
-        min={0}
-        step={5}
-        value={effort}
-        onChange={(e) => setEffort(e.target.value)}
-      />
-      {effortMissing ? (
-        <span className="hint" style={{ color: "var(--status-critical)" }}>
-          Log the effort spent before moving this off In progress.
-        </span>
-      ) : null}
+        {nextOptions.length > 1 ? (
+          <div>
+            <span className="label">Move to</span>
+            <Segmented
+              label="Move to"
+              items={nextOptions.map((s) => ({ value: s, label: statusLabel(s) }))}
+              value={status}
+              onChange={setStatus}
+            />
+          </div>
+        ) : (
+          <p className="hint">Done is final — this can't move any further.</p>
+        )}
 
-      <label className="label" style={{ marginTop: 12 }} htmlFor="dlg-summary">
-        Summary
-      </label>
-      <textarea
-        id="dlg-summary"
-        className="field"
-        rows={3}
-        value={summary}
-        onChange={(e) => setSummary(e.target.value)}
-        placeholder="Shown on the dashboard, and synced to Jira"
-      />
+        <div>
+          <label className="label" htmlFor="dlg-due">Due date</label>
+          <DateField id="dlg-due" label="due date" value={dueAt} onChange={setDueAt} />
+        </div>
 
-      {nextOptions.length > 1 ? (
-        <>
-          <label className="label" style={{ marginTop: 12 }} htmlFor="dlg-comment">
-            Comment{statusChanged ? " *" : ""}
-          </label>
-          <textarea
-            id="dlg-comment"
-            className={`field${commentMissing ? " is-invalid" : ""}`}
+        <Field
+          label={`Effort (min) — total for this task, not an addition${item.status === "in_progress" ? " *" : ""}`}
+          type="number"
+          min={0}
+          step={5}
+          value={effort}
+          onChange={(e) => setEffort(e.target.value)}
+          error={effortMissing ? "Log the effort spent before moving this off In progress." : undefined}
+        />
+
+        <TextArea
+          label="Summary"
+          rows={3}
+          value={summary}
+          onChange={(e) => setSummary(e.target.value)}
+          placeholder="Shown on the dashboard, and synced to Jira"
+        />
+
+        {nextOptions.length > 1 ? (
+          <TextArea
+            label={`Comment${statusChanged ? " *" : ""}`}
             rows={2}
             value={comment}
             onChange={(e) => setComment(e.target.value)}
             placeholder="What happened, or why it's moving — posted to Jira as a comment"
+            error={commentMissing ? "A comment is required when moving status." : undefined}
           />
-          {commentMissing ? (
-            <span className="hint" style={{ color: "var(--status-critical)" }}>
-              A comment is required when moving status.
-            </span>
-          ) : null}
-        </>
-      ) : null}
-
-      <div className="btn-row">
-        <span className="muted">
-          {item.jira_issue_key ? `Syncs ${item.jira_issue_key}` : "Not linked to Jira"}
-        </span>
-        <span className="topbar-spacer" />
-        {canDelete ? (
-          <button className="btn btn-danger" disabled={saving} onClick={remove}>
-            Delete
-          </button>
         ) : null}
-        <button className="btn btn-secondary" onClick={onClose}>
-          Cancel
-        </button>
-        <button
-          className="btn btn-primary"
-          disabled={saving || nothingChanged || commentMissing || effortMissing}
-          onClick={save}
-        >
-          {saving ? "Saving…" : "Save"}
-        </button>
-      </div>
-    </dialog>
+      </form>
+      {confirmEl}
+    </Dialog>
   );
 }

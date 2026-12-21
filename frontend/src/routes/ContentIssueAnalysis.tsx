@@ -1,270 +1,215 @@
-import { useMemo, useState } from "react";
-import {
-  Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
-} from "recharts";
+import { useMemo } from "react";
+import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../api";
-import { AXIS, CATEGORICAL, MUTED, TOOLTIP } from "../charts";
-import { Donut } from "../components/Donut";
-import { Async, Card, SectionHeading, StatTile } from "../components/ui";
-import { num, relativeTime } from "../format";
+import { AXIS, BAR_CURSOR, GRID, MUTED, SERIES, TOOLTIP, useReducedMotion } from "../charts";
+import { PeriodStepper, monthEnd, monthsSince } from "../components/PeriodStepper";
+import { Async, Card, DataTable, PageHeader, Segmented, Stat, SyncControl, Tabs } from "../components/ui";
+import { addDays, dmy, num, pct, teamToday, weekStart } from "../format";
 import { useApi } from "../hooks/useApi";
 import { useContentIssueSync } from "../hooks/useContentIssueSync";
+import { useUrlState } from "../hooks/useUrlState";
+import type { ContentIssueOverview } from "../types";
+import "../styles/analytics.css";
 
-type Mode = "weekly" | "monthly";
+type Mode = "week" | "month";
+type Setter = ContentIssueOverview["setters"][number];
 
-// The "Content Issue" request type has been tracked in Jira since August
-// 2026 — listing exactly that range, newest first, is what keeps every past
-// month reachable as more of them accumulate (see ContentHealth.tsx's
-// identical FIRST_TRACKED_MONTH reasoning).
-const FIRST_TRACKED = new Date(2026, 7, 1);
+// "Content Issue" has been tracked in Jira since August 2026; nothing earlier exists.
+const FIRST_TRACKED = "2026-08-01";
 
-interface PeriodOption {
-  key: string;
-  from: string;
-  to: string;
-  label: string;
+function weeksSince(first: string, today: string): string[] {
+  const out: string[] = [];
+  for (let w = weekStart(today); w >= weekStart(first); w = addDays(w, -7)) out.push(w);
+  return out;
 }
 
-const iso = (d: Date) => d.toLocaleDateString("en-CA");
+const monthLabel = (iso: string) =>
+  new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-IN", { month: "long", year: "numeric", timeZone: "UTC" });
 
-function monthOption(d: Date): PeriodOption {
-  const start = new Date(d.getFullYear(), d.getMonth(), 1);
-  const end = new Date(start.getFullYear(), start.getMonth() + 1, 0);
-  return {
-    key: `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}`,
-    from: iso(start),
-    to: iso(end),
-    label: start.toLocaleDateString(undefined, { month: "long", year: "numeric" }),
-  };
-}
-
-function trackedMonths(): PeriodOption[] {
-  const months: PeriodOption[] = [];
-  const now = new Date();
-  let d = new Date(now.getFullYear(), now.getMonth(), 1);
-  while (d >= FIRST_TRACKED) {
-    months.push(monthOption(d));
-    d = new Date(d.getFullYear(), d.getMonth() - 1, 1);
-  }
-  return months;
-}
-
-/** Monday of the calendar week containing `d` — a fixed week, not a rolling
- *  "last 7 days", so "previous week" means something stable to click back to. */
-function mondayOf(d: Date): Date {
-  const day = d.getDay();
-  const diff = (day === 0 ? -6 : 1) - day;
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + diff);
-}
-
-function weekOption(monday: Date): PeriodOption {
-  const end = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
-  const fmt = (x: Date) => x.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  return { key: iso(monday), from: iso(monday), to: iso(end), label: `${fmt(monday)} – ${fmt(end)}` };
-}
-
-function trackedWeeks(): PeriodOption[] {
-  const weeks: PeriodOption[] = [];
-  const firstMonday = mondayOf(FIRST_TRACKED);
-  let d = mondayOf(new Date());
-  while (d >= firstMonday) {
-    weeks.push(weekOption(d));
-    d = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 7);
-  }
-  return weeks;
-}
-
-function dayOf(dateIso: string): string {
-  return `${new Date(`${dateIso}T00:00:00`).getDate()}`;
-}
-
+/** Content issues raised against our questions, one week or month at a time:
+ * a sentence, four numbers, one chart, then who and what. */
 export function ContentIssueAnalysis() {
-  const [mode, setMode] = useState<Mode>("weekly");
-  const weeks = useMemo(trackedWeeks, []);
-  const months = useMemo(trackedMonths, []);
-  const [weekKey, setWeekKey] = useState(weeks[0]?.key);
-  const [monthKey, setMonthKey] = useState(months[0]?.key);
-  const sync = useContentIssueSync();
+  const today = teamToday();
+  const [mode, setMode] = useUrlState<Mode>("view", "week");
+  const [at, setAt] = useUrlState<string>("at", "");
+  const sync = useContentIssueSync().sync;
+  const reduced = useReducedMotion();
 
-  const options = mode === "weekly" ? weeks : months;
-  const selectedKey = mode === "weekly" ? weekKey : monthKey;
-  const period = options.find((o) => o.key === selectedKey) ?? options[0];
-  const { from, to, label } = period ?? { from: "", to: "", label: "" };
+  const starts = useMemo(
+    () => (mode === "week" ? weeksSince(FIRST_TRACKED, today) : monthsSince(FIRST_TRACKED, today)),
+    [mode, today]
+  );
+  const from = starts.includes(at) ? at : starts[0];
+  const to = mode === "week" ? addDays(from, 6) : monthEnd(from);
+  const label = mode === "week" ? `${dmy(from)} – ${dmy(to)}` : monthLabel(from);
+  const display =
+    from === starts[0] ? (mode === "week" ? "This week" : "This month")
+      : from === starts[1] ? (mode === "week" ? "Last week" : "Last month") : label;
 
-  const overview = useApi(() => api.contentIssuesOverview({ from, to }), [from, to]);
-
-  const cumulative = useMemo(() => {
-    if (!overview.data) return [];
-    let running = 0;
-    return overview.data.daily.map((d) => {
-      running += d.valid;
-      return { date: dayOf(d.date), cumulative: running };
-    });
-  }, [overview.data]);
+  const overview = useApi(() => api.contentIssuesOverview({ from, to }), [from, to], {
+    key: ["content-issues", from, to],
+    keepPreviousData: true,
+  });
 
   return (
     <>
-      <SectionHeading
-        title="Content Issue Analysis"
-        color="var(--accent-orange)"
-        action={
-          <span className="sync">
-            <span className="sync-age" aria-live="polite">
-              {sync.syncing
-                ? "Syncing from Jira…"
-                : sync.lastError
-                  ? `Sync failed — ${sync.lastError.slice(0, 60)}`
-                  : sync.lastSynced
-                    ? `Synced ${relativeTime(sync.lastSynced)}`
-                    : "Not synced yet"}
-            </span>
-            <button className="btn btn-secondary" disabled={sync.syncing} onClick={sync.refresh}>
-              {sync.syncing ? "Syncing…" : "Sync from Jira"}
-            </button>
-          </span>
-        }
+      <PageHeader
+        title="Content issues"
+        lead="Issues reported against our questions, how they were triaged, and whose questions they hit."
+        actions={<SyncControl sync={sync} label="Jira" />}
       />
 
-      <div className="period-group" role="radiogroup" aria-label="Weekly or monthly" style={{ marginBottom: 10, width: "fit-content" }}>
-        {(["weekly", "monthly"] as const).map((m) => (
-          <button
-            key={m}
-            role="radio"
-            aria-checked={mode === m}
-            className="period-btn"
-            onClick={() => setMode(m)}
-          >
-            {m === "weekly" ? "Weekly" : "Monthly"}
-          </button>
-        ))}
-      </div>
-
-      <div className="month-strip" role="tablist" aria-label={mode === "weekly" ? "Week" : "Month"}>
-        {options.map((o) => (
-          <button
-            key={o.key}
-            role="tab"
-            aria-selected={selectedKey === o.key}
-            className={`month-pill${selectedKey === o.key ? " active" : ""}`}
-            onClick={() => (mode === "weekly" ? setWeekKey(o.key) : setMonthKey(o.key))}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-      <p className="tab-blurb">
-        {mode === "weekly"
-          ? `Content issues reported the week of ${label}.`
-          : `Content issues reported in ${label} — the flow across the month, not just the total.`}
-      </p>
+      <PeriodStepper
+        noun={mode}
+        value={from}
+        display={display}
+        onChange={(v) => setAt(v === starts[0] ? null : v)}
+        options={starts.map((s) => ({
+          value: s,
+          label: mode === "week" ? `Week of ${dmy(s)}` : monthLabel(s),
+        }))}
+      >
+        <Segmented
+          label="Period length"
+          value={mode}
+          onChange={(m) => { setMode(m === "week" ? null : m); setAt(null); }}
+          items={[{ value: "week", label: "Week" }, { value: "month", label: "Month" }]}
+        />
+      </PeriodStepper>
 
       <Async
         loading={overview.loading}
         error={overview.error}
-        data={overview.data}
-        empty={{ title: "No content issues reported in this range yet", hint: "Sync from Jira above to pull it." }}
+        reload={overview.reload}
+        stale={overview.fetching}
+        // A period with nothing reported gets the empty state, not an empty chart.
+        data={overview.data?.total ? overview.data : null}
+        empty={{ title: "No content issues in this period", hint: "Try an earlier period, or sync from Jira." }}
       >
-        {(data) => (
-          <div className="month-fade" key={selectedKey}>
-            <div className="stat-row reveal-stagger">
-              <StatTile label="Total reported" value={num(data.total)} />
-              <StatTile label="Valid" value={num(data.valid_count)} accent="var(--accent-aqua)" />
-              <StatTile label="Invalid" value={num(data.invalid_count)} accent="var(--accent-indigo)" />
-              <StatTile label="Customer-flagged" value={num(data.customer_count)} accent="var(--accent-orange)" />
-              <StatTile label="Platform issue" value={num(data.platform_count)} accent="var(--accent-blue)" />
-              {/* Always shown, even at 0 — hiding this tile when it's zero is
-                  exactly what made "6 reported, 3 valid + 1 invalid" look like
-                  a bug instead of 2 not-yet-triaged issues. */}
-              <StatTile label="Pending triage" value={num(data.unknown_count)} sub="no status set yet" />
-            </div>
-            <p className="hint">
-              Valid + Invalid + Customer-flagged + Platform issue + Pending triage always adds up to Total reported.
-            </p>
-
-            <div className="bento-grid">
-              <Card title="Status breakdown" sub="Valid / invalid / customer-flagged / platform issue, this range">
-                <Donut
-                  slices={[
-                    { key: "valid", label: "Valid", value: data.valid_count, colour: CATEGORICAL[0] },
-                    { key: "invalid", label: "Invalid", value: data.invalid_count, colour: CATEGORICAL[1] },
-                    { key: "customer", label: "Customer", value: data.customer_count, colour: CATEGORICAL[2] },
-                    { key: "platform_issue", label: "Platform issue", value: data.platform_count, colour: "var(--accent-blue)" },
-                    { key: "unknown", label: "Pending triage", value: data.unknown_count, colour: MUTED },
-                  ]}
-                  total={data.total}
-                  totalLabel="reported"
-                  maxSlices={5}
-                />
-              </Card>
-
-              <Card title="Impact" sub="Summed across valid issues only">
-                <div className="stat-row stat-row--bare">
-                  <StatTile label="Tests impacted" value={num(data.impact.tests_impacted)} />
-                  <StatTile label="Candidates impacted" value={num(data.impact.candidates_impacted)} />
-                  <StatTile label="Customers impacted" value={num(data.impact.customers_impacted)} />
-                </div>
-              </Card>
-            </div>
-
-            <Card title="Valid issues by setter" sub={label}>
-              {data.setters.length ? (
-                <div className="setter-list">
-                  {data.setters.map((s) => (
-                    <div className="setter-row" key={`${s.setter}-${s.setter_last_modified}`}>
-                      <div className="setter-row-main">
-                        <span className="setter-name">{s.setter}</span>
-                        <span className="setter-modified">Last modified by {s.setter_last_modified}</span>
-                        <div className="setter-issue-links">
-                          {s.issues.map((issue) => (
-                            <a key={issue.issue_key} className="tag" href={issue.url} target="_blank" rel="noreferrer">
-                              {issue.issue_key}
-                            </a>
-                          ))}
-                        </div>
-                      </div>
-                      <span className="pill pill-muted mono">{s.count}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="muted">No valid issues in this range.</p>
-              )}
-            </Card>
-
-            {mode === "monthly" ? (
-              <>
-                <Card title="Issues per day" sub="Stacked by status — is volume or the invalid rate trending?">
-                  <ResponsiveContainer width="100%" height={260}>
-                    <BarChart data={data.daily.map((d) => ({ ...d, day: dayOf(d.date) }))}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="var(--line)" vertical={false} />
-                      <XAxis dataKey="day" tick={{ fill: AXIS.stroke, fontSize: AXIS.fontSize }} axisLine={{ stroke: "var(--line)" }} tickLine={false} />
-                      <YAxis tick={{ fill: AXIS.stroke, fontSize: AXIS.fontSize }} axisLine={{ stroke: "var(--line)" }} tickLine={false} allowDecimals={false} />
-                      <Tooltip contentStyle={TOOLTIP} cursor={{ fill: "var(--surface-2)" }} />
-                      <Bar dataKey="valid" stackId="s" fill={CATEGORICAL[0]} name="Valid" />
-                      <Bar dataKey="invalid" stackId="s" fill={CATEGORICAL[1]} name="Invalid" />
-                      <Bar dataKey="customer" stackId="s" fill={CATEGORICAL[2]} name="Customer" />
-                      <Bar dataKey="platform_issue" stackId="s" fill="var(--accent-blue)" name="Platform issue" />
-                      <Bar dataKey="unknown" stackId="s" fill={MUTED} name="Pending triage" radius={[4, 4, 0, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </Card>
-
-                <Card title="Cumulative valid issues" sub="Running total across the month">
-                  <ResponsiveContainer width="100%" height={220}>
-                    <LineChart data={cumulative}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="var(--line)" vertical={false} />
-                      <XAxis dataKey="date" tick={{ fill: AXIS.stroke, fontSize: AXIS.fontSize }} axisLine={{ stroke: "var(--line)" }} tickLine={false} />
-                      <YAxis tick={{ fill: AXIS.stroke, fontSize: AXIS.fontSize }} axisLine={{ stroke: "var(--line)" }} tickLine={false} allowDecimals={false} />
-                      <Tooltip contentStyle={TOOLTIP} />
-                      <Line type="monotone" dataKey="cumulative" stroke={CATEGORICAL[0]} strokeWidth={2.5} dot={false} isAnimationActive />
-                    </LineChart>
-                  </ResponsiveContainer>
-                </Card>
-              </>
-            ) : null}
-          </div>
-        )}
+        {(data) => <IssueReport data={data} label={label} reduced={reduced} />}
       </Async>
     </>
+  );
+}
+
+function IssueReport({ data, label, reduced }: { data: ContentIssueOverview; label: string; reduced: boolean }) {
+  const other = data.customer_count + data.platform_count;
+  const setters = [...data.setters].sort((a, b) => b.count - a.count);
+  const daily = data.daily.map((d) => ({
+    day: dmy(d.date).slice(0, 5),
+    Valid: d.valid,
+    Invalid: d.invalid,
+    "Other / untriaged": d.customer + d.platform_issue + d.unknown,
+  }));
+
+  return (
+    <>
+      <p className="headline">
+        <strong>{num(data.total)} issue{data.total === 1 ? "" : "s"}</strong> reported for {label}.{" "}
+        {data.total ? (
+          <>
+            <strong>{num(data.valid_count)}</strong> were real content problems
+            {data.unknown_count ? <>, and <strong>{num(data.unknown_count)}</strong> still need triage</> : null}.
+            {setters[0] ? <> Most were on questions set by <strong>{setters[0].setter}</strong>.</> : null}
+          </>
+        ) : null}
+      </p>
+
+      <div className="stat-row stats-gap">
+        <Stat label="Reported" value={data.total} />
+        <Stat label="Valid" value={data.valid_count} sub={data.total ? `${pct(data.valid_count / data.total)} of reported` : undefined} />
+        <Stat label="Invalid" value={data.invalid_count} sub={other ? `+${num(other)} customer or platform` : undefined} />
+        <Stat label="Pending triage" value={data.unknown_count} className={data.unknown_count ? "stat--action" : undefined}
+              sub="no status set in Jira yet" />
+      </div>
+
+      <Card title="Issues per day" sub="Valid against everything else, day by day">
+        <ResponsiveContainer width="100%" height={240}>
+          <BarChart data={daily} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+            <CartesianGrid {...GRID} vertical={false} />
+            <XAxis dataKey="day" tick={AXIS} axisLine={{ stroke: "var(--line)" }} tickLine={false} interval="preserveStartEnd" />
+            <YAxis tick={AXIS} axisLine={false} tickLine={false} allowDecimals={false} />
+            <Tooltip contentStyle={TOOLTIP} cursor={BAR_CURSOR} />
+            <Legend iconType="square" wrapperStyle={{ fontSize: 12 }} />
+            <Bar dataKey="Valid" stackId="s" fill={SERIES[0]} isAnimationActive={!reduced} />
+            <Bar dataKey="Invalid" stackId="s" fill={SERIES[1]} isAnimationActive={!reduced} />
+            <Bar dataKey="Other / untriaged" stackId="s" fill={MUTED} fillOpacity={0.35} radius={[3, 3, 0, 0]}
+                 isAnimationActive={!reduced} />
+          </BarChart>
+        </ResponsiveContainer>
+      </Card>
+
+      <div className="section-gap">
+        <Tabs
+          label="Issue detail"
+          param="tab"
+          items={[{ value: "setters", label: `By setter (${setters.length})` }, { value: "status", label: "Status detail" }]}
+        />
+        <TabBody data={data} setters={setters} />
+      </div>
+    </>
+  );
+}
+
+function TabBody({ data, setters }: { data: ContentIssueOverview; setters: Setter[] }) {
+  const [tab] = useUrlState<"setters" | "status">("tab", "setters");
+  if (tab === "status") {
+    const rows = [
+      { key: "Valid", value: data.valid_count, help: "A real problem in the question: wrong answer, unclear wording, broken test case." },
+      { key: "Invalid", value: data.invalid_count, help: "Checked and the question was fine; the report was a misunderstanding." },
+      { key: "Customer", value: data.customer_count, help: "Down to the customer's own setup or edits, not our content." },
+      { key: "Platform issue", value: data.platform_count, help: "A product bug, passed to the platform team." },
+      { key: "Pending triage", value: data.unknown_count, help: "No status set in Jira yet." },
+    ];
+    return (
+      <div className="stack section-gap">
+        <DataTable
+          rows={rows}
+          rowKey={(r) => r.key}
+          pageSize={0}
+          caption="Every reported issue falls in exactly one status; together they add up to the total."
+          columns={[
+            { key: "status", header: "Status", cell: (r) => <><strong>{r.key}</strong><span className="cell-sub">{r.help}</span></> },
+            { key: "count", header: "Issues", numeric: true, cell: (r) => num(r.value) },
+            { key: "share", header: "Share", numeric: true, cell: (r) => (data.total ? pct(r.value / data.total) : "—") },
+          ]}
+        />
+        <Card title="Impact of valid issues">
+          <dl className="figures">
+            <div className="figure"><dt>Tests affected</dt><dd>{num(data.impact.tests_impacted)}</dd></div>
+            <div className="figure"><dt>Candidates affected</dt><dd>{num(data.impact.candidates_impacted)}</dd></div>
+            <div className="figure"><dt>Customers affected</dt><dd>{num(data.impact.customers_impacted)}</dd></div>
+          </dl>
+        </Card>
+      </div>
+    );
+  }
+  return (
+    <div className="section-gap">
+      <DataTable
+        rows={setters}
+        rowKey={(s) => `${s.setter}|${s.setter_last_modified}`}
+        defaultSort={{ key: "count", dir: "descending" }}
+        empty={{ title: "No valid issues in this period" }}
+        columns={[
+          {
+            key: "setter", header: "Question setter", sortValue: (s) => s.setter,
+            cell: (s) => <><strong>{s.setter}</strong><span className="cell-sub">Last edited by {s.setter_last_modified}</span></>,
+          },
+          { key: "count", header: "Valid issues", numeric: true, sortValue: (s) => s.count, cell: (s) => num(s.count) },
+          { key: "issues", header: "Tickets", cell: (s) => <IssueChips issues={s.issues} /> },
+        ]}
+      />
+    </div>
+  );
+}
+
+function IssueChips({ issues }: { issues: Setter["issues"] }) {
+  return (
+    <span className="chips">
+      {issues.map((i) => (
+        <a key={i.issue_key} className="chip" href={i.url} target="_blank" rel="noreferrer">{i.issue_key}</a>
+      ))}
+    </span>
   );
 }

@@ -3,6 +3,7 @@ import { api } from "../api";
 import { Async, Card, SectionHeading, StatTile } from "../components/ui";
 import { today } from "../format";
 import { useApi } from "../hooks/useApi";
+import { Icon } from "../components/Icon";
 
 const initial = (name: string) => (name.slice(0, 1) || "?").toUpperCase();
 
@@ -15,7 +16,7 @@ function Mark({ yes, label }: { yes: boolean; label: string }) {
       title={label}
       aria-label={label}
     >
-      {yes ? "✓" : "✗"}
+      <Icon name={yes ? "check" : "close"} size={13} strokeWidth={2.2} />
     </span>
   );
 }
@@ -54,10 +55,10 @@ export function PlanBoard() {
                 </div>
                 <div className="plan-legend">
                   <span className="plan-legend-item">
-                    <span className="pb-mark pb-mark--yes" aria-hidden="true">✓</span> yes
+                    <span className="pb-mark pb-mark--yes" aria-hidden="true"><Icon name="check" size={11} strokeWidth={2.2} /></span> yes
                   </span>
                   <span className="plan-legend-item">
-                    <span className="pb-mark pb-mark--no" aria-hidden="true">✗</span> no
+                    <span className="pb-mark pb-mark--no" aria-hidden="true"><Icon name="close" size={11} strokeWidth={2.2} /></span> no
                   </span>
                 </div>
                 <div className="table-scroll sticky-col">

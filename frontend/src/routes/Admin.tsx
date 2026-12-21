@@ -1,10 +1,13 @@
-import { useState } from "react";
-import { ApiError, api } from "../api";
-import { Async, Banner, Card, SectionHeading } from "../components/ui";
+import { useState, type ReactNode } from "react";
+import "../styles/tools.css";
+import { ApiError, api, errorMessage } from "../api";
+import { Async, Banner, Button, Card, Dialog, PageHeader, Tabs, useConfirm, useToast } from "../components/ui";
+import { useUrlState } from "../hooks/useUrlState";
 import { DateField } from "../components/DateField";
-import { dmy, relativeTime, today } from "../format";
-import { useApi } from "../hooks/useApi";
-import type { Lookup, Skill } from "../types";
+import { dmy, relativeTime, teamToday } from "../format";
+import { invalidate, useApi } from "../hooks/useApi";
+import type { Lookup, Skill, SyncStatus } from "../types";
+import { Icon } from "../components/Icon";
 
 type LookupKind = "task-types" | "question-types";
 
@@ -88,6 +91,7 @@ function MemberEditor() {
   });
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [confirm, confirmEl] = useConfirm();
 
   async function add() {
     setError(null);
@@ -112,11 +116,12 @@ function MemberEditor() {
   }
 
   async function remove(m: { id: number; display_name: string }) {
-    const ok = confirm(
-      `Remove ${m.display_name}?\n\n` +
-        "If they never logged any work they're deleted outright. If they did, " +
-        "their history is kept and their access is revoked instead."
-    );
+    const ok = await confirm({
+      title: `Remove ${m.display_name}?`,
+      message: "If they never logged any work they're deleted outright. If they did, their history is kept and their access is revoked instead.",
+      confirmLabel: "Remove",
+      danger: true,
+    });
     if (!ok) return;
     setError(null);
     setNote(null);
@@ -161,7 +166,8 @@ function MemberEditor() {
   }
 
   return (
-    <Card title="Members" sub="an email links a person to their Google account at sign-in">
+    <Card title="Members" sub="An email links a person to their Google account at sign-in.">
+      {confirmEl}
       {error ? <Banner tone="error">{error.message}</Banner> : null}
       {note ? <Banner tone="info">{note}</Banner> : null}
 
@@ -530,7 +536,7 @@ function HolidayEditor() {
   const list = useApi(() => api.holidays(), []);
   const [error, setError] = useState<ApiError | null>(null);
   const [name, setName] = useState("");
-  const [date, setDate] = useState(today());
+  const [date, setDate] = useState(teamToday());
   const [busy, setBusy] = useState(false);
 
   async function add() {
@@ -573,7 +579,7 @@ function HolidayEditor() {
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && name.trim() && add()}
         />
-        <DateField value={date} min={today()} ariaLabel="Holiday date" onChange={setDate} />
+        <DateField value={date} min={teamToday()} ariaLabel="Holiday date" onChange={setDate} />
         <button className="btn btn-primary" disabled={busy || !name.trim()} onClick={add}>
           {busy ? "Adding…" : "+ Add holiday"}
         </button>
@@ -586,7 +592,7 @@ function HolidayEditor() {
             {rows.map((h) => (
               <div className="admin-row" key={h.date}>
                 <span className="holiday-badge">
-                  <span className="holiday-badge-icon" aria-hidden="true">🗓️</span>
+                  <span className="holiday-badge-icon"><Icon name="calendar" /></span>
                   {h.name}
                 </span>
                 <span className="mono muted">{dmy(h.date)}</span>
@@ -602,47 +608,39 @@ function HolidayEditor() {
   );
 }
 
-function istWeekday(): number {
-  return new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" })).getDay();
-}
+/** Day of the week in the team's timezone, 0 = Sunday. */
+const teamWeekday = () => new Date(`${teamToday()}T00:00:00Z`).getUTCDay();
 
 /** A manual escape hatch for "Monday was a holiday, the team's still
- * offline" — opens the Mon/Fri weekly-plan filing window on any other day,
+ * offline": opens the Mon/Fri weekly-plan window on any other day,
  * self-expiring at midnight so it never bleeds into an unrelated day. */
 function WeeklyPlanOverrideCard() {
-  const override = useApi(() => api.weeklyPlanOverride(), []);
-  const [error, setError] = useState<ApiError | null>(null);
+  const override = useApi(() => api.weeklyPlanOverride(), [], { key: "weekly-plan-override" });
+  const toast = useToast();
+  const [confirm, confirmEl] = useConfirm();
   const [busy, setBusy] = useState<"monday" | "friday" | "close" | "">("");
 
-  const day = istWeekday();
+  const day = teamWeekday();
   const naturallyOpen = day === 1 ? "monday" : day === 5 ? "friday" : null;
 
-  async function open(phase: "monday" | "friday") {
-    const ok = confirm(
-      `Open the ${phase === "monday" ? "Monday plan-filing" : "Friday achievements"} window ` +
-        "right now, for the whole team, ahead of its normal schedule?"
-    );
-    if (!ok) return;
-    setError(null);
+  async function run(phase: "monday" | "friday" | "close") {
+    if (phase !== "close") {
+      const ok = await confirm({
+        title: phase === "monday" ? "Open Monday plan filing now?" : "Open Friday achievements now?",
+        message: "This opens it for the whole team, ahead of its normal day. It closes on its own at midnight.",
+        confirmLabel: "Open it",
+      });
+      if (!ok) return;
+    }
     setBusy(phase);
     try {
-      await api.openWeeklyPlanOverride(phase);
+      if (phase === "close") await api.closeWeeklyPlanOverride();
+      else await api.openWeeklyPlanOverride(phase);
       override.reload();
+      invalidate("weekly-plan-window");
+      toast.success(phase === "close" ? "Override closed" : "Window opened for the team");
     } catch (e) {
-      setError(e as ApiError);
-    } finally {
-      setBusy("");
-    }
-  }
-
-  async function close() {
-    setError(null);
-    setBusy("close");
-    try {
-      await api.closeWeeklyPlanOverride();
-      override.reload();
-    } catch (e) {
-      setError(e as ApiError);
+      toast.error(errorMessage(e));
     } finally {
       setBusy("");
     }
@@ -651,41 +649,32 @@ function WeeklyPlanOverrideCard() {
   return (
     <Card
       title="Weekly plan override"
-      sub="open the Monday/Friday filing window early — e.g. Monday was a holiday and the team was offline"
+      sub="Open the Monday or Friday window early, for example when Monday was a holiday."
     >
-      {error ? <Banner tone="error">{error.message}</Banner> : null}
-
-      <Async loading={override.loading} error={override.error} data={override.data}>
+      {confirmEl}
+      <Async loading={override.loading} error={override.error} reload={override.reload} data={override.data}>
         {(state) =>
           state.phase ? (
             <div className="admin-row">
               <span>
                 <strong>{state.phase === "monday" ? "Monday plan filing" : "Friday achievements"}</strong>{" "}
-                is open early{state.opened_by ? ` — opened by ${state.opened_by}` : ""}.
+                is open early{state.opened_by ? `, opened by ${state.opened_by}` : ""}.
               </span>
               <span className="muted">Closes automatically at midnight.</span>
-              <button className="section-action" disabled={busy === "close"} onClick={close}>
-                {busy === "close" ? "Closing…" : "Close now"}
-              </button>
+              <Button size="sm" loading={busy === "close"} onClick={() => run("close")}>Close now</Button>
             </div>
           ) : (
             <div className="btn-row">
-              <button
-                className="btn btn-secondary"
-                disabled={!!busy || naturallyOpen === "monday"}
-                title={naturallyOpen === "monday" ? "It's already Monday" : undefined}
-                onClick={() => open("monday")}
-              >
-                {busy === "monday" ? "Opening…" : "Open Monday plan now"}
-              </button>
-              <button
-                className="btn btn-secondary"
-                disabled={!!busy || naturallyOpen === "friday"}
-                title={naturallyOpen === "friday" ? "It's already Friday" : undefined}
-                onClick={() => open("friday")}
-              >
-                {busy === "friday" ? "Opening…" : "Open Friday achievements now"}
-              </button>
+              <Button disabled={!!busy || naturallyOpen === "monday"} loading={busy === "monday"}
+                      title={naturallyOpen === "monday" ? "It's already Monday" : undefined}
+                      onClick={() => run("monday")}>
+                Open Monday plan now
+              </Button>
+              <Button disabled={!!busy || naturallyOpen === "friday"} loading={busy === "friday"}
+                      title={naturallyOpen === "friday" ? "It's already Friday" : undefined}
+                      onClick={() => run("friday")}>
+                Open Friday achievements now
+              </Button>
             </div>
           )
         }
@@ -694,143 +683,181 @@ function WeeklyPlanOverrideCard() {
   );
 }
 
-function Integrations() {
-  const sync = useApi(() => api.syncStatus(), []);
-  const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState("");
+/* ── integrations ─────────────────────────────────────────────────────────── */
 
-  async function act(label: string, fn: () => Promise<{ [k: string]: unknown }>) {
+const SOURCES: { key: string; name: string; what: string }[] = [
+  { key: "jira_backfill", name: "Jira", what: "Tickets filed from plans and updates, and work assigned in Jira." },
+  { key: "content_requests", name: "Content requests", what: "The TCE content request queue." },
+  { key: "content_issues", name: "Content issues", what: "Issues reported against questions." },
+  { key: "redash", name: "Redash", what: "Candidate usage behind Content health." },
+];
+
+/** Flatten a Slack dry-run result into the lines that would be posted. */
+function previewLines(result: Record<string, unknown>): string[] {
+  const block = (b: Record<string, unknown>) => [String(b.parent ?? ""), ...((b.replies as string[]) ?? [])];
+  if (Array.isArray(result.entries)) return (result.entries as Record<string, unknown>[]).flatMap(block);
+  if ("parent" in result) return block(result);
+  return [String(result.detail ?? "Nothing to post.")];
+}
+
+function SourceCard({
+  row, name, what, children, synced = true,
+}: { row?: SyncStatus; name: string; what: string; children?: ReactNode; synced?: boolean }) {
+  const status = row?.last_status ?? null;
+  const tone = status === "ok" ? "pill-closed" : status === "running" ? "pill-in_progress"
+    : status === "error" || status === "auth_failed" ? "pill-blocked" : "pill-muted";
+  const label = status === "ok" ? "Working" : status === "running" ? "Syncing"
+    : status === "auth_failed" ? "Sign-in failed" : status === "error" ? "Failing" : "Not synced yet";
+  return (
+    <Card
+      className="integration-card"
+      title={name}
+      sub={what}
+      action={synced ? <span className={`pill ${tone}`}>{label}</span> : null}
+    >
+      {synced ? (
+        <p className="muted integration-when">
+          {row?.last_synced_at ? `Last synced ${relativeTime(row.last_synced_at)}` : "Never synced"}
+        </p>
+      ) : null}
+      {row?.last_error && status !== "ok" ? <Banner tone="error">{row.last_error}</Banner> : null}
+      {children ? <div className="btn-row">{children}</div> : null}
+    </Card>
+  );
+}
+
+function Integrations() {
+  const sync = useApi(() => api.syncStatus(), [], { key: "sync-status" });
+  const toast = useToast();
+  const [confirm, confirmEl] = useConfirm();
+  const [busy, setBusy] = useState("");
+  const [preview, setPreview] = useState<{ title: string; lines: string[] } | null>(null);
+
+  async function act<T>(label: string, fn: () => Promise<T>, done: (r: T) => void) {
     setBusy(label);
-    setNote(null);
     try {
-      const result = await fn();
-      setNote(JSON.stringify(result));
+      done(await fn());
       sync.reload();
     } catch (e) {
-      setNote((e as ApiError).message);
+      toast.error(errorMessage(e), { retry: () => void act(label, fn, done) });
     } finally {
       setBusy("");
     }
   }
 
+  async function rollCall(phase: "morning" | "evening") {
+    const ok = await confirm({
+      title: `Post the ${phase === "morning" ? "plan" : "update"} roll call now?`,
+      message: "It goes to the team channel straight away instead of at its scheduled time (11:05 / 19:35).",
+      confirmLabel: "Post to Slack",
+    });
+    if (!ok) return;
+    await act(phase, () => api.slackRollCall(phase), (r) =>
+      r.posted === false ? toast.error(`Not posted: ${String(r.reason ?? "unknown reason")}`) : toast.success("Roll call posted"));
+  }
+
+  const rows = new Map((sync.data ?? []).map((r) => [r.key, r]));
+  const others = (sync.data ?? []).filter((r) => !SOURCES.some((s) => s.key === r.key));
+
   return (
-    <Card title="Integrations" sub="Jira and Slack">
-      {note ? <Banner tone="info">{note}</Banner> : null}
-
-      <Async loading={sync.loading} error={sync.error} data={sync.data} empty={{ title: "Never synced" }}>
-        {(rows) => (
-          <div>
-            {rows.map((r) => (
-              <div className="admin-row" key={r.key}>
-                <span>
-                  <strong>{r.key}</strong>{" "}
-                  <span className="muted">{relativeTime(r.last_synced_at)}</span>
-                  {r.error ? <div className="hint">{r.error}</div> : null}
-                </span>
-                <span
-                  className={`pill ${r.status === "ok" ? "pill-closed" : r.status === "auth_failed" ? "pill-blocked" : "pill-muted"}`}
-                >
-                  {r.status ?? "unknown"}
-                </span>
-                <span />
-              </div>
-            ))}
-          </div>
-        )}
-      </Async>
-
-      <div className="btn-row">
-        <button
-          className="section-action"
-          disabled={!!busy}
-          onClick={() => act("jira", () => api.jiraHealth())}
-        >
-          {busy === "jira" ? "Checking…" : "Check Jira credentials"}
-        </button>
-        <button
-          className="section-action"
-          disabled={!!busy}
-          onClick={() => act("sync", () => api.syncContentRequests())}
-        >
-          {busy === "sync" ? "Syncing…" : "Sync content requests"}
-        </button>
-        <button
-          className="section-action"
-          disabled={!!busy}
-          onClick={() => act("retry", () => api.retryPendingJira())}
-        >
-          {busy === "retry" ? "Retrying…" : "Retry stuck Jira writes"}
-        </button>
-      </div>
-
-      <div className="btn-row">
-        {(["plan", "update"] as const).map((kind) => (
-          <button
-            key={kind}
-            className="section-action"
-            disabled={!!busy}
-            onClick={() => act(kind, () => api.slackDigest(kind, true))}
-          >
-            Preview today's {kind} digest
-          </button>
+    <>
+      {confirmEl}
+      {sync.error ? <Banner tone="error" action={<Button size="sm" onClick={sync.reload}>Retry</Button>}>{sync.error.message}</Banner> : null}
+      <div className="integration-grid">
+        {SOURCES.map((s) => (
+          <SourceCard key={s.key} row={rows.get(s.key)} name={s.name} what={s.what}>
+            {s.key === "jira_backfill" ? (
+              <>
+                <Button size="sm" loading={busy === "jira-health"} disabled={!!busy}
+                        onClick={() => act("jira-health", () => api.jiraHealth(), (r) =>
+                          r.ok ? toast.success(`Jira credentials work${r.account ? ` (signed in as ${r.account})` : ""}`)
+                               : toast.error(`Jira credentials failed: ${r.error ?? "check the token and base URL"}`))}>
+                  Check credentials
+                </Button>
+                <Button size="sm" loading={busy === "retry"} disabled={!!busy}
+                        onClick={() => act("retry", () => api.retryPendingJira(), (r) =>
+                          toast.success(r.retried ? `Retried ${r.retried} stuck ticket${r.retried > 1 ? "s" : ""}` : "Nothing was stuck"))}>
+                  Retry stuck tickets
+                </Button>
+              </>
+            ) : s.key === "content_requests" ? (
+              <Button size="sm" loading={busy === "cr"} disabled={!!busy}
+                      onClick={() => act("cr", () => api.syncContentRequests(), (r) =>
+                        r.started === false ? toast.error(r.reason === "running" ? "A sync is already running." : "Synced moments ago; try again shortly.")
+                                            : toast.success("Content requests sync started"))}>
+                Sync now
+              </Button>
+            ) : null}
+          </SourceCard>
         ))}
-      </div>
-      <p className="hint">
-        Renders the message without sending — the digest itself posts automatically.
-      </p>
 
-      <div className="btn-row" style={{ marginTop: 12 }}>
-        {([
-          { phase: "morning" as const, label: "Post plan roll call now" },
-          { phase: "evening" as const, label: "Post update roll call now" },
-        ]).map(({ phase, label }) => (
-          <button
-            key={phase}
-            className="btn btn-secondary"
-            disabled={!!busy}
-            onClick={() =>
-              confirm(
-                `Post the ${phase} roll call to Slack now, instead of waiting for its ` +
-                  "scheduled time? This is visible to the channel."
-              ) && act(phase, () => api.slackRollCall(phase))
-            }
-          >
-            {busy === phase ? "Posting…" : label}
-          </button>
-        ))}
+        <SourceCard name="Slack" what="Daily digests and the 11:05 / 19:35 roll calls." synced={false}>
+          {(["plan", "update"] as const).map((kind) => (
+            <Button key={kind} size="sm" loading={busy === kind} disabled={!!busy}
+                    onClick={() => act(kind, () => api.slackDigest(kind, true), (r) =>
+                      setPreview({ title: `Today's ${kind} digest (preview)`, lines: previewLines(r) }))}>
+              Preview {kind} digest
+            </Button>
+          ))}
+          <Button size="sm" loading={busy === "morning"} disabled={!!busy} onClick={() => rollCall("morning")}>
+            Post plan roll call
+          </Button>
+          <Button size="sm" loading={busy === "evening"} disabled={!!busy} onClick={() => rollCall("evening")}>
+            Post update roll call
+          </Button>
+        </SourceCard>
+
+        {others.map((r) => <SourceCard key={r.key} row={r} name={r.key} what="Background sync." />)}
       </div>
-      <p className="hint">
-        Runs the same roll call as the 11:05/19:35 schedule, right now, regardless of the time of day.
-      </p>
-    </Card>
+
+      {preview ? (
+        <Dialog open wide title={preview.title} onClose={() => setPreview(null)}
+                footer={<><span className="topbar-spacer" /><Button onClick={() => setPreview(null)}>Close</Button></>}>
+          <p className="hint">Nothing was sent. This is what would be posted.</p>
+          <pre className="slack-preview">{preview.lines.filter(Boolean).join("\n\n")}</pre>
+        </Dialog>
+      ) : null}
+    </>
   );
 }
 
+type Section = "people" | "calendar" | "taxonomy" | "integrations";
+
 export function Admin() {
+  const [section] = useUrlState<Section>("section", "people");
   return (
     <>
-      <SectionHeading title="Admin" color="var(--accent-orange)" />
-      <MemberEditor />
-      <div className="grid cols-2" style={{ marginTop: 12 }}>
-        <LookupList kind="task-types" title="Work types"
-                    sub="synced from Jira · offered on the plan and update forms" />
-        <LookupList kind="question-types" title="Question types"
-                    sub="synced from Jira · optional tag on each ticket" />
-      </div>
-      <div style={{ marginTop: 12 }}>
-        <SkillEditor />
-      </div>
-      <div style={{ marginTop: 12 }}>
-        <SkillWindow />
-      </div>
-      <div style={{ marginTop: 12 }}>
-        <HolidayEditor />
-      </div>
-      <div style={{ marginTop: 12 }}>
-        <WeeklyPlanOverrideCard />
-      </div>
-      <div style={{ marginTop: 12 }}>
-        <Integrations />
+      <PageHeader title="Settings" lead="People, the team calendar, what the forms offer, and connected tools." />
+      <Tabs
+        label="Settings sections"
+        param="section"
+        items={[
+          { value: "people", label: "People" },
+          { value: "calendar", label: "Calendar" },
+          { value: "taxonomy", label: "Taxonomy" },
+          { value: "integrations", label: "Integrations" },
+        ]}
+      />
+      <div className="settings-panel stack">
+        {section === "calendar" ? (
+          <>
+            <HolidayEditor />
+            <WeeklyPlanOverrideCard />
+            <SkillWindow />
+          </>
+        ) : section === "taxonomy" ? (
+          <>
+            <div className="grid cols-2">
+              <LookupList kind="task-types" title="Work types" sub="Synced from Jira. Offered on the plan and update forms." />
+              <LookupList kind="question-types" title="Question types" sub="Synced from Jira. An optional tag on each ticket." />
+            </div>
+            <SkillEditor />
+          </>
+        ) : section === "integrations" ? (
+          <Integrations />
+        ) : (
+          <MemberEditor />
+        )}
       </div>
     </>
   );

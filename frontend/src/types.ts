@@ -16,6 +16,24 @@ export interface CurrentUser {
   email: string;
   name: string | null;
   member: { id: number; display_name: string; role: string } | null;
+  /** Role used for gating; super-admins (no member row) resolve to "admin".
+   * Optional until every server sends it — fall back to member.role. */
+  effective_role?: "admin" | "manager" | "member";
+  is_superadmin?: boolean;
+}
+
+/** One area of work, from GET /meta/areas (the single taxonomy). */
+export interface Area {
+  key: string;
+  label: string;
+  is_request: boolean;
+}
+
+/** GET /weekly-plan/window — the server decides when adding/reviewing is open. */
+export interface WeeklyPlanWindow {
+  week_start: string;
+  can_add: boolean;
+  can_review: boolean;
 }
 
 export interface Lookup {
@@ -41,12 +59,16 @@ export interface Item {
   status: Status;
   jira_issue_key: string | null;
   jira_issue_url: string | null;
-  jira_state: "none" | "pending" | "ok" | "failed";
+  jira_state: JiraState;
   jira_error: string | null;
   jira_missing: boolean;
   parent_issue_key: string | null;
   parent_issue_url: string | null;
 }
+
+export type JiraState = "none" | "pending" | "creating" | "ok" | "failed" | "deferred";
+/** An entry item as PATCH /entry-items/{id} returns it. */
+export type EntryItem = Item;
 
 export interface Entry {
   id: number;
@@ -68,6 +90,10 @@ export interface Holiday {
 
 export interface TodayStatus {
   date: string;
+  /** Today in the team's timezone (ISO) — the one definition of "today". */
+  team_today?: string;
+  /** Monday of the current week (ISO). */
+  week_start?: string;
   you: {
     member_id: number | null;
     member: string | null;
@@ -76,6 +102,8 @@ export interface TodayStatus {
     plan_entry_id: number | null;
     planned_count: number;
     updated_count: number;
+    on_leave?: boolean;
+    holiday?: string | null;
   };
   planned: number;
   updated: number;
@@ -113,7 +141,7 @@ export interface WorkLogRow {
   request_type: string | null;
   jira_issue_key: string | null;
   jira_issue_url: string | null;
-  jira_state: "none" | "pending" | "ok" | "failed";
+  jira_state: JiraState;
   jira_error: string | null;
   jira_missing: boolean;
   parent_issue_key: string | null;
@@ -140,6 +168,10 @@ export interface Summary {
   in_progress: number;
   blocked: number;
   closed: number;
+  /** Not closed (open + in progress + blocked) — the one meaning of "open". */
+  active: number;
+  /** Status `open`: filed, not started. */
+  not_started: number;
   completion_rate: number | null;
 }
 
@@ -163,6 +195,8 @@ export interface MemberStat {
   in_progress: number;
   blocked: number;
   closed: number;
+  active: number;
+  not_started: number;
   completion_rate: number | null;
 }
 
@@ -178,6 +212,8 @@ export interface AreaStat {
   in_progress: number;
   blocked: number;
   closed: number;
+  active: number;
+  not_started: number;
 }
 
 export interface PipelineStat {
@@ -213,6 +249,13 @@ export interface CustomerStat {
   outstanding: number;
 }
 
+/** GET /analytics/by-customer — the top `limit` rows plus true totals. */
+export interface CustomerPage {
+  items: CustomerStat[];
+  total_customers: number;
+  total_effort_minutes: number;
+}
+
 export interface MemberProfile {
   member: { id: number; display_name: string; role: string; email: string | null };
   range: { from: string; to: string };
@@ -221,7 +264,7 @@ export interface MemberProfile {
   by_pipeline: PipelineStat[];
   by_task_type: TaskTypeStat[];
   by_question_type: { question_type: string; tasks: number; volume: number }[];
-  by_customer: CustomerStat[];
+  by_customer: CustomerPage;
   by_area: AreaStat[];
   effort_breakdown: EffortBreakdown;
   quality: QualityMix;
@@ -249,9 +292,15 @@ export interface PlanDailyStatus {
   updated: boolean;
   created: number;
   closed: number;
+  /** On leave / company holiday that day: neutral, excluded from x/N. */
+  on_leave: boolean;
+  holiday: boolean;
 }
 
 export interface CycleTime {
+  /** "x of y measured": tickets in the median, of all finished in range. */
+  measured: number;
+  total: number;
   /** Tasks the median is actually computed over. */
   closed_tasks: number;
   /** Finished tasks in range — the denominator for `coverage`. */
@@ -315,6 +364,8 @@ export interface AreaByMember {
     tasks: number;
     effort_minutes: number;
     closed: number;
+    /** The "Unassigned" bucket for Jira issues with no assignee. */
+    is_placeholder: boolean;
     share_of_area: number | null;
   }[];
 }
@@ -380,8 +431,10 @@ export interface ContentRequest {
 export interface SyncStatus {
   key: string;
   last_synced_at: string | null;
-  status: string | null;
-  error: string | null;
+  last_status: "ok" | "running" | "error" | string | null;
+  last_error: string | null;
+  /** When the current/last run started (new column). */
+  started_at: string | null;
 }
 
 export type WeeklyPlanStatus = "yet_to_start" | "in_progress" | "blocked" | "completed";
@@ -528,6 +581,10 @@ export interface McqReviewJobSummary {
   filename: string;
   status: McqJobStatus;
   created_at: string;
+  /** Questions in the workbook, known once parsed. */
+  row_count?: number | null;
+  /** Questions reviewed so far (progress = reviewed_count / row_count). */
+  reviewed_count?: number | null;
 }
 
 export interface McqCheckResult {
@@ -651,6 +708,8 @@ export interface EqrQuestionRow {
   l2_status: EqrL2Status;
   l2_comments: string | null;
   l2_verdict: EqrVerdict | null;
+  /** Echo back as `expected_updated_at` on submit; a newer write → 409 "stale". */
+  updated_at?: string | null;
 }
 
 export interface EqrRecentlyReviewed {

@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { useUrlState } from "../hooks/useUrlState";
 import { api, type EntryFilters } from "../api";
 import { StatusDialog } from "../components/StatusDialog";
 import { Async, SectionHeading } from "../components/ui";
@@ -46,12 +47,15 @@ const asItem = (r: WorkLogRow): Item => ({
 
 export function WorkLog({ range, me }: { range: Range; me: CurrentUser["member"] }) {
   const isLead = me?.role === "admin" || me?.role === "manager";
-  const [params] = useSearchParams();
-  const [filters, setFilters] = useState<EntryFilters>(() => {
-    const status = params.get("status");
-    return status ? { status } : {};
-  });
+  // The URL's ?status= wins whenever it changes, so a link landing on this
+  // (kept-alive) tab applies its filter instead of being ignored (X8).
+  const [urlStatus] = useUrlState("status", "");
+  const [filters, setFilters] = useState<EntryFilters>(() => (urlStatus ? { status: urlStatus } : {}));
   const [page, setPage] = useState(1);
+  useEffect(() => {
+    setFilters((f) => ((f.status ?? "") === urlStatus ? f : { ...f, status: urlStatus || undefined }));
+    setPage(1);
+  }, [urlStatus]);
   const [busy, setBusy] = useState(false);
   const [moving, setMoving] = useState<Item | null>(null);
 
@@ -215,7 +219,7 @@ export function WorkLog({ range, me }: { range: Range; me: CurrentUser["member"]
                               {r.jira_issue_key} removed
                             </span>
                           ) : r.jira_issue_key ? (
-                            <a className="tag" href={r.jira_issue_url ?? "#"} target="_blank"
+                            <a className="tag" href={r.jira_issue_url ?? undefined} target="_blank"
                                rel="noreferrer">{r.jira_issue_key}</a>
                           ) : r.jira_state === "pending" ? (
                             <span className="pill pill-muted">syncing…</span>
@@ -233,7 +237,7 @@ export function WorkLog({ range, me }: { range: Range; me: CurrentUser["member"]
                         <td className="cell-notes">
                           {r.notes ?? "—"}
                           {r.parent_issue_key ? (
-                            <a className="tag" href={r.parent_issue_url ?? "#"} target="_blank"
+                            <a className="tag" href={r.parent_issue_url ?? undefined} target="_blank"
                                rel="noreferrer" title="Parent ticket" style={{ marginLeft: 6 }}>
                               ↑ {r.parent_issue_key}
                             </a>
@@ -262,7 +266,7 @@ export function WorkLog({ range, me }: { range: Range; me: CurrentUser["member"]
       </Async>
 
       {moving ? (
-        <StatusDialog item={moving} onClose={() => setMoving(null)} onSaved={rows.reload}
+        <StatusDialog item={moving} onClose={() => setMoving(null)} onChange={(_, settled) => { if (settled) rows.reload(); }}
                       canDelete={me?.role === "admin"} />
       ) : null}
     </>

@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api } from "../api";
 import { Banner, Skeleton } from "../components/ui";
 import { useApi } from "../hooks/useApi";
+import { dmyTime } from "../format";
 import type {
   CurrentUser,
   EqrHistory,
@@ -127,7 +128,7 @@ function RecentEvents() {
                 <td className="eqr-center">{e.l1_done}/{e.total}</td>
                 <td className="eqr-center">{e.fully_validated}/{e.total}</td>
                 <td>{e.created_by?.display_name ?? "—"}</td>
-                <td className="eqr-mono">{new Date(e.synced_at).toLocaleDateString()}</td>
+                <td className="eqr-mono">{dmyTime(e.synced_at).slice(0, 10)}</td>
               </tr>
             ))}
           </tbody>
@@ -362,7 +363,7 @@ function DetailPanel({
 
       {row.resurfaced_removed && (
         <Banner tone="error">
-          Marked <strong>removed</strong> on {row.last_reviewed_at ? new Date(row.last_reviewed_at).toLocaleDateString() : "—"}, but
+          Marked <strong>removed</strong> on {dmyTime(row.last_reviewed_at).slice(0, 10)}, but
           still present in this event's live library pull — library-side removal may not have happened yet.
           This app only logs the request.
         </Banner>
@@ -501,7 +502,7 @@ function HistoryDialog({ history, onClose }: { history: EqrHistory; onClose: () 
         {history.entries.map((h, i) => (
           <div className="eqr-tl-item" key={i}>
             <div className="eqr-tl-meta">
-              {new Date(h.at).toLocaleString()} · {h.level.toUpperCase()} · {h.by} · event <code>{h.event_slug}</code>
+              {dmyTime(h.at)} · {h.level.toUpperCase()} · {h.by} · event <code>{h.event_slug}</code>
             </div>
             <div className="eqr-tl-body">
               {h.verdict && <span className={`pill pill-${STATUS_PILL[h.verdict]}`}>{STATUS_LABEL[h.verdict]}</span>} {h.note}
@@ -940,7 +941,7 @@ function ImportSummaryView({ summary }: { summary: EqrImportSummary }) {
         {summary.total_conflicts > 0 && (
           <span className="pill pill-blocked">{summary.total_conflicts} conflict{summary.total_conflicts === 1 ? "" : "s"} skipped</span>
         )}
-        {summary.warnings.length > 0 && <span className="pill pill-muted">{summary.warnings.length} warning{summary.warnings.length === 1 ? "" : "s"}</span>}
+        {summary.warnings.length > 0 && <span className="pill pill-warn">{summary.warnings.length} warning{summary.warnings.length === 1 ? "" : "s"}</span>}
       </div>
 
       <table className="eqr-grid" style={{ width: "100%" }}>
@@ -1242,7 +1243,7 @@ function GridRow({
             : <span className="pill pill-closed">Done</span>}
         </td>
         <td className="eqr-center">{row.last_verdict ? <span className={`pill pill-${STATUS_PILL[row.last_verdict]}`}>{STATUS_LABEL[row.last_verdict]}</span> : <span className="pill pill-muted">—</span>}</td>
-        <td className="eqr-mono">{row.last_reviewed_at ? new Date(row.last_reviewed_at).toLocaleDateString() : "—"}</td>
+        <td className="eqr-mono">{dmyTime(row.last_reviewed_at).slice(0, 10)}</td>
         {EXTRA_COLUMNS.filter((c) => visibleCols.has(c.key as string)).map((c) => (
           <td key={String(c.key)}>{Array.isArray(row[c.key]) ? (row[c.key] as string[]).join(", ") : String(row[c.key] ?? "—")}</td>
         ))}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { RankedBars } from "./RankedBars";
-import { dmy } from "../format";
+import { dmy, duration, num } from "../format";
 import type { EffortBreakdown } from "../types";
 
 const DIMENSIONS = [
@@ -12,8 +12,8 @@ const DIMENSIONS = [
 
 type Dimension = (typeof DIMENSIONS)[number]["key"];
 
-export const hours = (minutes: number): string =>
-  minutes >= 60 ? `${Math.round(minutes / 60).toLocaleString()}h` : `${minutes}m`;
+/** @deprecated use duration() from format.ts — the one effort formatter. */
+export const hours = (minutes: number): string => duration(minutes);
 
 /** What a headline effort figure is actually made of.
  *
@@ -42,7 +42,7 @@ export function EffortDrilldown({
         <div>
           <div className="stat-value mono">{hours(data.effort_minutes)}</div>
           <div className="muted">
-            logged across {data.tasks.toLocaleString()} tickets
+            logged across {num(data.tasks)} tickets
           </div>
         </div>
         <div className="drilldown-caveats">

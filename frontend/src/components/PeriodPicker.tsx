@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { DateField } from "./DateField";
-import { addDays, dmy, today } from "../format";
+import { addDays, dmy, teamToday } from "../format";
 import type { Range } from "../hooks/usePeriod";
 import type { Period } from "../types";
 
@@ -18,7 +18,7 @@ const pretty = dmy;
 
 export function PeriodPicker({ range }: { range: Range }) {
   const id = useId();
-  const t = today();
+  const t = teamToday();
   // A year back is plenty of history to look at; further than that has never
   // once been a real request and just invites picking a meaningless range.
   const earliest = addDays(t, -365);
@@ -82,6 +82,7 @@ export function PeriodPicker({ range }: { range: Range }) {
           <DateField
             id={`${id}-from`}
             label="from date"
+            required
             value={range.from}
             min={earliest}
             max={range.to < t ? range.to : t}
@@ -93,6 +94,7 @@ export function PeriodPicker({ range }: { range: Range }) {
           <DateField
             id={`${id}-to`}
             label="to date"
+            required
             value={range.to}
             min={range.from}
             // No future dates: nothing has been logged there, and a range

@@ -18,7 +18,7 @@ import { useApi } from "../hooks/useApi";
 import type { Range } from "../hooks/usePeriod";
 import type { CurrentUser, Item } from "../types";
 import { bucketFor, bucketNoun, bucketTick, groupSeries } from "../series";
-import { TOOLTIP } from "../charts";
+import { ACTIVE_DOT, LINE_CURSOR, SERIES, SIGNAL, TOOLTIP } from "../charts";
 import { Donut } from "../components/Donut";
 import { EffortDrilldown } from "../components/EffortDrilldown";
 import { RankedBars } from "../components/RankedBars";
@@ -110,8 +110,8 @@ export function MemberDetail({ range, me }: { range: Range; me: CurrentUser["mem
                       ? `, ${mins(Math.round(pr.totals.effort_minutes / pr.totals.tasks))} per ticket`
                       : ""}
                     .{" "}
-                    {pr.by_customer.length
-                      ? `Worked for ${pr.by_customer.length} customers.`
+                    {pr.by_customer.total_customers
+                      ? `Worked for ${pr.by_customer.total_customers} customers.`
                       : "No customer recorded — Jira only captures it on Content Requests."}
                   </>
                 ) : (
@@ -136,7 +136,7 @@ export function MemberDetail({ range, me }: { range: Range; me: CurrentUser["mem
               />
               <StatTile label="Done" value={pct(pr.totals.completion_rate)}
                         sub={`${pr.totals.closed} of ${pr.totals.tasks}`} accent="var(--accent-aqua)" />
-              <StatTile label="Customers" value={num(pr.by_customer.length)} />
+              <StatTile label="Customers" value={num(pr.by_customer.total_customers)} />
             </div>
 
 
@@ -175,11 +175,11 @@ export function MemberDetail({ range, me }: { range: Range; me: CurrentUser["mem
 
             <div className="grid cols-2" style={{ marginTop: 12 }}>
               <Card title="Customers" sub="Content Requests only — Jira records it nowhere else">
-                {pr.by_customer.length === 0 ? (
+                {pr.by_customer.total_customers === 0 ? (
                   <div className="empty">No customer recorded against their work.</div>
                 ) : (
                   <RankedBars
-                    items={pr.by_customer.slice(0, 9).map((c) => ({
+                    items={pr.by_customer.items.slice(0, 9).map((c) => ({
                       key: c.customer, label: c.customer,
                       value: c.effort_minutes, sub: `${c.tasks} tickets`,
                     }))}
@@ -248,12 +248,13 @@ export function MemberDetail({ range, me }: { range: Range; me: CurrentUser["mem
                 />
                 <Tooltip
                   contentStyle={TOOLTIP}
+                  cursor={LINE_CURSOR}
                   labelFormatter={(d) => bucketTick(String(d), bucket)}
                 />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
-                <Bar dataKey="tasks" name="Tasks" fill="var(--accent-blue)" radius={[3, 3, 0, 0]} maxBarSize={26} />
-                <Bar dataKey="volume" name="Items" fill="var(--accent-indigo)" radius={[3, 3, 0, 0]} maxBarSize={26} />
-                <Line dataKey="closed" name="Closed" stroke="var(--accent-aqua)" strokeWidth={2} dot={false} type="monotone" />
+                <Bar dataKey="tasks" name="Tasks" fill={SERIES[0]} radius={[3, 3, 0, 0]} maxBarSize={26} />
+                <Bar dataKey="volume" name="Items" fill={SERIES[1]} radius={[3, 3, 0, 0]} maxBarSize={26} />
+                <Line dataKey="closed" name="Closed" stroke={SIGNAL} strokeWidth={2} dot={false} activeDot={ACTIVE_DOT} type="monotone" />
               </ComposedChart>
             </ResponsiveContainer>
           )}
@@ -391,7 +392,7 @@ export function MemberDetail({ range, me }: { range: Range; me: CurrentUser["mem
                           </span>
                         ) : null}
                         {r.parent_issue_key ? (
-                          <a className="tag" href={r.parent_issue_url ?? "#"} target="_blank"
+                          <a className="tag" href={r.parent_issue_url ?? undefined} target="_blank"
                              rel="noreferrer" title="Parent ticket" style={{ marginLeft: 6 }}>
                             ↑ {r.parent_issue_key}
                           </a>
@@ -407,7 +408,7 @@ export function MemberDetail({ range, me }: { range: Range; me: CurrentUser["mem
       </Async>
 
       {moving ? (
-        <StatusDialog item={moving} onClose={() => setMoving(null)} onSaved={entries.reload}
+        <StatusDialog item={moving} onClose={() => setMoving(null)} onChange={(_, settled) => { if (settled) entries.reload(); }}
                       canDelete={me?.role === "admin"} />
       ) : null}
     </>

@@ -1,106 +1,131 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
-import { ApiError, api } from "../api";
-import { Async, Banner } from "../components/ui";
+import { api } from "../api";
+import { Async, Button, Card, Field, Form, PageHeader, SectionHeading, useConfirm } from "../components/ui";
 import { useApi } from "../hooks/useApi";
+import { useMutation } from "../hooks/useMutation";
+import type { TaxonomyTag } from "../types";
+import { BackLink, useRole } from "./toolsCommon";
 
-/** Utils > Skill Taxonomy — the master (category, tag) list the MCQ
- * Reviewer's Skill Tag Coverage check reads live from the DB. An edit here
- * applies to the very next review, no deploy needed. */
+const KEY = "utils/taxonomy";
+
+/** Utils > Skill taxonomy — the master (category, tag) list the MCQ
+ * Reviewer's tag-coverage check reads live. Everyone can read it; only
+ * admins change it (the server enforces the same). */
 export function TaxonomyManager() {
-  const groups = useApi(() => api.taxonomy(), []);
-  const [category, setCategory] = useState("");
-  const [tag, setTag] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<ApiError | null>(null);
+  const groups = useApi(() => api.taxonomy(), [], { key: KEY });
+  const isAdmin = useRole() === "admin";
+  const [confirm, confirmEl] = useConfirm();
 
-  async function add() {
-    if (!category.trim() || !tag.trim()) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await api.addTaxonomyTag(category.trim(), tag.trim());
-      setTag("");
-      groups.reload();
-    } catch (e) {
-      setError(e as ApiError);
-    } finally {
-      setSaving(false);
-    }
-  }
+  const remove = useMutation((t: TaxonomyTag) => api.removeTaxonomyTag(t.id), {
+    invalidates: [KEY],
+    successToast: (_r, t) => `Removed "${t.tag}".`,
+  });
 
-  async function remove(id: number, label: string) {
-    if (!confirm(`Remove "${label}"?`)) return;
-    setError(null);
-    try {
-      await api.removeTaxonomyTag(id);
-      groups.reload();
-    } catch (e) {
-      setError(e as ApiError);
-    }
+  async function askRemove(t: TaxonomyTag) {
+    if (await confirm({ title: `Remove "${t.tag}"?`, message: `It leaves ${t.category}. The next MCQ review stops accepting it.`, confirmLabel: "Remove", danger: true }))
+      void remove.run(t);
   }
 
   return (
     <>
-      <div className="util-page-head">
-        <Link className="btn btn-secondary" to="/utils">← Back</Link>
-        <span className="util-page-title">Skill Taxonomy</span>
-      </div>
-      <p className="tab-blurb">
-        Add or remove tags from the taxonomy the MCQ Reviewer checks Skill/topic tags against.
-      </p>
+      <PageHeader
+        eyebrow={<BackLink to="/utils">Utils</BackLink>}
+        title="Skill taxonomy"
+        lead="The tags the MCQ Reviewer checks each question's skill/topic tags against. Changes apply to the very next review."
+      />
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-title">Add a tag</div>
-        <div className="btn-row" style={{ marginTop: 8, flexWrap: "wrap" }}>
-          <input
-            className="field" placeholder="Category (e.g. Programming Languages)"
-            aria-label="Category"
-            value={category} onChange={(e) => setCategory(e.target.value)}
-            style={{ minWidth: 240 }}
-          />
-          <input
-            className="field" placeholder="Tag (e.g. Rust)"
-            aria-label="Tag"
-            value={tag} onChange={(e) => setTag(e.target.value)}
-            style={{ minWidth: 160 }}
-          />
-          <button className="btn btn-primary" disabled={saving || !category.trim() || !tag.trim()} onClick={add}>
-            {saving ? "Adding…" : "+ Add tag"}
-          </button>
-        </div>
-        {error ? <Banner tone="error">{error.message}</Banner> : null}
-      </div>
+      {isAdmin ? <AddTag categories={(groups.data ?? []).map((g) => g.category)} /> : null}
 
-      <Async
-        loading={groups.loading}
-        error={groups.error}
-        data={groups.data}
-        empty={{ title: "No taxonomy tags yet", hint: "Add the first one above." }}
-      >
+      <SectionHeading title="Tags by category" />
+      <Async {...groups} empty={{ title: "No taxonomy tags yet", hint: isAdmin ? "Add the first one above." : undefined }}>
         {(items) => (
-          <div className="reveal-stagger" style={{ display: "grid", gap: 12 }}>
+          <div className="tools-stack">
             {items.map((g) => (
-              <div className="card" key={g.category}>
-                <div className="card-title">{g.category}</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+              <Card key={g.category} title={g.category} sub={`${g.tags.length} tag${g.tags.length === 1 ? "" : "s"}`}>
+                <ul className="tools-tags">
                   {g.tags.map((t) => (
-                    <span key={t.id} className="pill" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <li key={t.id} className="tools-tag">
                       {t.tag}
-                      <button
-                        className="btn-icon" title={`Remove ${t.tag}`} aria-label={`Remove ${t.tag}`}
-                        onClick={() => remove(t.id, t.tag)}
-                      >
-                        ✕
-                      </button>
-                    </span>
+                      {isAdmin ? (
+                        <Button
+                          variant="quiet"
+                          size="sm"
+                          icon="close"
+                          aria-label={`Remove ${t.tag}`}
+                          disabled={remove.pending}
+                          onClick={() => void askRemove(t)}
+                        />
+                      ) : null}
+                    </li>
                   ))}
-                </div>
-              </div>
+                </ul>
+              </Card>
             ))}
           </div>
         )}
       </Async>
+      {confirmEl}
+    </>
+  );
+}
+
+function AddTag({ categories }: { categories: string[] }) {
+  const [category, setCategory] = useState("");
+  const [tag, setTag] = useState("");
+  const add = useMutation((c: string, t: string) => api.addTaxonomyTag(c, t), {
+    invalidates: [KEY],
+    errorToast: false,
+    successToast: (r) => `Added "${r.tag}" to ${r.category}.`,
+    onSuccess: () => setTag(""),
+  });
+  const err = add.error;
+  const tagError = err?.status === 409 ? "That tag is already in this category." : err?.fields.tag ?? null;
+  const categoryError = err?.fields.category ?? null;
+  const formError = err && !tagError && !categoryError ? err.message : null;
+
+  return (
+    <>
+      <SectionHeading title="Add a tag" />
+      <Card sub="Pick an existing category to keep groups together, or type a new one.">
+        <Form
+          className="tools-form-row"
+          onSubmit={() => {
+            if (category.trim() && tag.trim()) void add.run(category.trim(), tag.trim());
+          }}
+        >
+          <Field
+            label="Category"
+            list="taxonomy-categories"
+            placeholder="Programming Languages"
+            value={category}
+            error={categoryError}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              add.reset();
+            }}
+            required
+          />
+          <datalist id="taxonomy-categories">
+            {categories.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
+          <Field
+            label="Tag"
+            placeholder="Rust"
+            value={tag}
+            error={tagError ?? formError}
+            onChange={(e) => {
+              setTag(e.target.value);
+              add.reset();
+            }}
+            required
+          />
+          <Button type="submit" variant="primary" icon="plus" loading={add.pending} disabled={!category.trim() || !tag.trim()}>
+            Add tag
+          </Button>
+        </Form>
+      </Card>
     </>
   );
 }
