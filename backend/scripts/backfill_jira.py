@@ -25,6 +25,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from core.config import settings
 from core.database import Session
+from core.dates import TZ
 from core.orm import (
     DailyEntry,
     EntryItem,
@@ -52,8 +53,10 @@ FIELDS = (
     "customfield_10233,customfield_10225,customfield_10521,customfield_10240,"
     # [CHART] Time in Status and Resolution SLA. Jira computes both; the
     # alternative is replaying every changelog ourselves.
-    "customfield_10013,customfield_10530"
+    "customfield_10013,customfield_10530,labels"
 )
+# Stamped by integrations.jira on every issue it creates; see `label_for`.
+APP_LABEL_PREFIX = "cpulse-item-"
 
 # `customfield_10529` (Time Taken to Resolve) and `customfield_10522` (Resolved
 # On) look like they'd serve here and don't: 10529 returns negative values
@@ -234,7 +237,9 @@ async def resolve_people(db, names: set[str], create_missing: bool) -> dict[str,
 
     for name in [*CREATE_MEMBERS, UNASSIGNED]:
         if name.strip().lower() not in by_name:
-            m = Member(display_name=name, role="content")
+            m = Member(
+                display_name=name, role="content", is_placeholder=name == UNASSIGNED
+            )
             db.add(m)
             await db.flush()
             by_name[name.strip().lower()] = m.id
@@ -320,25 +325,20 @@ async def _sync_question_types(db, item: EntryItem, f: dict, cache: dict) -> Non
         )
 
 
-def _apply(item, f: dict, status: str, jira_status: str, names: dict) -> None:
-    """Every field Jira owns, written onto the item.
+def _apply_jira_owned(item, f: dict, jira_status: str, names: dict) -> None:
+    """Fields only Jira knows — safe to write onto a row the app created.
 
-    Shared by the insert and the refresh paths deliberately. They used to set
-    overlapping-but-different subsets, which is how effort stayed stale on
-    already-imported rows while looking correct on new ones.
+    Effort is Jira's too, but only taken when Jira has a value and the row
+    has no unsynced local write of its own (a pending push would otherwise
+    have its fresh minutes reverted to Jira's stale ones).
     """
     eff = f.get("customfield_10526")
-    minutes = int(eff) if eff is not None else None
-    item.effort_minutes = minutes
-    item.effort_suspect = bool(minutes and minutes > SUSPECT_OVER)
+    if eff is not None and getattr(item, "jira_state", "ok") in ("ok", "none"):
+        item.effort_minutes = int(eff)
+        item.effort_suspect = int(eff) > SUSPECT_OVER
     item.request_type = _val(f.get("customfield_10240"))
     item.external_issue_type = f["issuetype"]["name"].strip()
     item.external_status = jira_status
-    item.status = status
-    item.customer = _val(f.get("customfield_10225")) or None
-    item.pipeline = pipeline_for(f["issuetype"]["name"])
-    item.notes = (f.get("summary") or "")[:2000] or None
-    item.due_at = date.fromisoformat(f["duedate"]) if f.get("duedate") else None
     item.external_created_at = _naive(_dt(f.get("created")))
     item.resolved_at = _naive(_dt(f.get("resolutiondate")))
     item.resolution = _val(f.get("resolution"))
@@ -346,6 +346,80 @@ def _apply(item, f: dict, status: str, jira_status: str, names: dict) -> None:
     sla = _val(f.get("customfield_10530"))
     item.sla_met = None if sla is None else (sla.strip().lower() == "met")
     item.time_in_status = _time_in_status(f.get("customfield_10013"), names)
+
+
+def _apply(item, f: dict, status: str, jira_status: str, names: dict) -> None:
+    """Every field, for rows the sync itself owns (imported from Jira).
+
+    Shared by the insert and the refresh paths deliberately. They used to set
+    overlapping-but-different subsets, which is how effort stayed stale on
+    already-imported rows while looking correct on new ones. Rows the app
+    created get only `_apply_jira_owned`: notes, customer, pipeline, status
+    and due date are the app's, and overwriting them is how a ticket's notes
+    became its Jira title ten minutes after saving.
+    """
+    _apply_jira_owned(item, f, jira_status, names)
+    eff = f.get("customfield_10526")
+    minutes = int(eff) if eff is not None else None
+    item.effort_minutes = minutes
+    item.effort_suspect = bool(minutes and minutes > SUSPECT_OVER)
+    item.status = status
+    item.customer = _val(f.get("customfield_10225")) or None
+    item.pipeline = pipeline_for(f["issuetype"]["name"])
+    item.notes = (f.get("summary") or "")[:2000] or None
+    item.due_at = date.fromisoformat(f["duedate"]) if f.get("duedate") else None
+
+
+def _app_item_id(f: dict) -> int | None:
+    """The app item an issue was created for, from its `cpulse-item-<id>` label."""
+    for label in f.get("labels") or []:
+        if (
+            label.startswith(APP_LABEL_PREFIX)
+            and label[len(APP_LABEL_PREFIX) :].isdigit()
+        ):
+            return int(label[len(APP_LABEL_PREFIX) :])
+    return None
+
+
+async def _rows(db, where) -> dict[int, tuple]:
+    """Plan rows (not update mirrors) matching `where`, by item id, with the
+    entry fields the refresh needs."""
+    rows = await db.execute(
+        select(
+            EntryItem, DailyEntry.source, DailyEntry.member_id, DailyEntry.entry_date
+        )
+        .join(DailyEntry, DailyEntry.id == EntryItem.entry_id)
+        .where(where, EntryItem.plan_item_id.is_(None))
+    )
+    return {r[0].id: tuple(r) for r in rows}
+
+
+async def _sync_owned(db, item_ids: list[int]) -> set[int]:
+    """Items this sync imported, as opposed to ones the app created.
+
+    Not just "entry source is jira": filing a web plan onto a day that held
+    synced tickets turns that entry's source to 'web', but its imported rows
+    are still Jira's. The sync writes their creation event with source 'jira'.
+    """
+    if not item_ids:
+        return set()
+    sync_entries = select(DailyEntry.id).where(DailyEntry.source == "jira")
+    return {
+        i
+        for (i,) in await db.execute(
+            select(EntryItem.id).where(
+                EntryItem.id.in_(item_ids),
+                EntryItem.entry_id.in_(sync_entries)
+                | EntryItem.id.in_(
+                    select(EntryItemStatusEvent.entry_item_id).where(
+                        EntryItemStatusEvent.entry_item_id.in_(item_ids),
+                        EntryItemStatusEvent.source == "jira",
+                        EntryItemStatusEvent.from_status.is_(None),
+                    )
+                ),
+            )
+        )
+    }
 
 
 async def _entry_for(db, entries: dict, member_id: int, on: date, stats) -> int:
@@ -409,14 +483,28 @@ async def run(
         }
         other_id = task_cache.get("Others") or task_cache.get("Other")
 
+        # Only the fetched keys, not the whole table: the incremental run
+        # usually fetches a handful, and this used to load every key ever.
+        keys = [i["key"] for i in issues]
         seen = {
             k
             for (k,) in await db.execute(
                 select(EntryItem.jira_issue_key).where(
-                    EntryItem.jira_issue_key.isnot(None)
+                    EntryItem.jira_issue_key.in_(keys)
                 )
             )
         }
+        # The plan row per key (mirrors share the key and are never refreshed).
+        known = await _rows(db, EntryItem.jira_issue_key.in_(keys))
+        known = {row[0].jira_issue_key: row for row in known.values()}
+        # Issues this app created, by the item id in their label.
+        labelled = await _rows(
+            db,
+            EntryItem.id.in_(
+                {i for i in (_app_item_id(x["fields"]) for x in issues) if i}
+            ),
+        )
+        sync_owned = await _sync_owned(db, [r[0].id for r in known.values()])
         # One synthetic plan per member per day holds that day's issues.
         entries = {
             (m, d): i
@@ -443,31 +531,58 @@ async def run(
                 stats["skipped_no_member"] += 1
                 continue
             member_id = people[who]
-            on = _naive(_dt(f["created"])).date()
+            # The team's calendar day, not UTC's: a 09:00 IST ticket is 03:30
+            # UTC, and an 04:00 IST one used to land on the previous day.
+            on = _dt(f["created"]).astimezone(TZ).date()
+
+            app_id = _app_item_id(f)
+            if key not in seen and app_id in labelled:
+                # Created by this app, but the create's response was lost so
+                # the item never got its key. Attach it to that item — a new
+                # row would be the same ticket counted twice.
+                item = labelled[app_id][0]
+                if item.jira_issue_key is None:
+                    if not dry_run:
+                        item.jira_issue_key = key
+                        item.jira_issue_url = f"{settings.JIRA_BASE_URL}/browse/{key}"
+                        item.jira_state, item.jira_op, item.jira_error = (
+                            "ok",
+                            None,
+                            None,
+                        )
+                        _apply_jira_owned(item, f, jira_status, status_names)
+                    seen.add(key)
+                    stats["attached"] += 1
+                else:
+                    # A second ticket for an item that already has one: a
+                    # duplicate in Jira, not extra work. Reported, not imported.
+                    print(f"  duplicate of {item.jira_issue_key}: {key}")
+                    stats["duplicate_skipped"] += 1
+                continue
 
             if key in seen:
                 # --refresh re-reads what Jira may have changed since import,
                 # rather than forcing a wipe and full reload.
-                if refresh and not dry_run:
-                    item = await db.scalar(
-                        select(EntryItem).where(EntryItem.jira_issue_key == key)
-                    )
-                    if item is not None:
-                        _apply(item, f, status, jira_status, status_names)
-                        await _sync_question_types(db, item, f, question_cache)
-                        # Reassignment in Jira used to leave the item filed
-                        # under the original assignee forever: refresh updated
-                        # effort and status but never which member's entry the
-                        # row hung off. That is why 11 of Shruti's tickets and
-                        # 5 of Shivendra's sat on the wrong person while their
-                        # effort totals matched Jira exactly.
-                        entry = await db.get(DailyEntry, item.entry_id)
-                        if entry is not None and entry.member_id != member_id:
-                            item.entry_id = await _entry_for(
-                                db, entries, member_id, entry.entry_date, stats
-                            )
-                            stats["reassigned"] += 1
+                if refresh and not dry_run and key in known:
+                    item, _source, entry_member, entry_date = known[key]
+                    if item.id not in sync_owned:
+                        _apply_jira_owned(item, f, jira_status, status_names)
                         stats["refreshed"] += 1
+                        continue
+                    _apply(item, f, status, jira_status, status_names)
+                    await _sync_question_types(db, item, f, question_cache)
+                    # Reassignment in Jira used to leave the item filed
+                    # under the original assignee forever: refresh updated
+                    # effort and status but never which member's entry the
+                    # row hung off. That is why 11 of Shruti's tickets and
+                    # 5 of Shivendra's sat on the wrong person while their
+                    # effort totals matched Jira exactly.
+                    if entry_member != member_id:
+                        item.entry_id = await _entry_for(
+                            db, entries, member_id, entry_date, stats
+                        )
+                        stats["reassigned"] += 1
+                    stats["refreshed"] += 1
                 else:
                     stats["already_present"] += 1
                 continue
@@ -537,6 +652,44 @@ async def run(
 
     print("\n  " + "\n  ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
     return dict(stats)
+
+
+# Opening the dashboard triggers a sync, so every person who signs in calls it,
+# usually at the same time each morning. A run that finished within the
+# cooldown is enough for everyone; `force` (the topbar button) skips it.
+SYNC_COOLDOWN = timedelta(minutes=5)
+
+
+async def cooldown_left(force: bool = False) -> bool:
+    """True when a run finished recently enough that another is pointless."""
+    if force:
+        return False
+    async with Session() as db:
+        cursor = await db.get(SyncCursor, CURSOR)
+    last = cursor.last_synced_at if cursor else None
+    return bool(last) and datetime.now(UTC).replace(tzinfo=None) - last < SYNC_COOLDOWN
+
+
+async def sync_history(force: bool = False) -> dict:
+    """The incremental history sync, as both the 10-minute job and the
+    on-demand button run it. One run at a time across both (and across
+    processes) via `sync_run`, which also records running/ok/error on the
+    `jira_backfill` cursor for the UI."""
+    from core.sync_state import sync_run
+
+    if await cooldown_left(force):
+        return {"started": False, "reason": "cooldown"}
+    async with sync_run(CURSOR) as started:
+        if not started:
+            return {"started": False, "reason": "running"}
+        result = await run(
+            DEFAULT_FROM,
+            dry_run=False,
+            create_missing=True,
+            refresh=True,
+            incremental=True,
+        )
+    return {"started": True, **result}
 
 
 async def main() -> None:

@@ -114,7 +114,7 @@ export function Analytics({ range }: { range: Range }) {
                           <td className="num">{r.closed}</td>
                           <td className="num">
                             {r.no_update > 0 ? (
-                              <span className="pill pill-in_progress">{r.no_update}</span>
+                              <span className="pill pill-warn">{r.no_update}</span>
                             ) : (
                               "0"
                             )}
@@ -235,13 +235,15 @@ export function Analytics({ range }: { range: Range }) {
       {tab === "Customers" && (
         <>
         <Async loading={customers.loading} error={customers.error} data={customers.data}>
-          {(rows) => {
-            const effort = rows.reduce((s, r) => s + r.effort_minutes, 0);
-            const top3 = [...rows].sort((a, b) => b.effort_minutes - a.effort_minutes).slice(0, 3);
+          {(page) => {
+            // Totals come from the server: `items` is only the top N, so
+            // summing it would understate the denominator.
+            const effort = page.total_effort_minutes;
+            const top3 = page.items.slice(0, 3);
             const share = top3.reduce((s, r) => s + r.effort_minutes, 0) / (effort || 1);
             return (
               <p className="insight">
-                <strong>{rows.length}</strong> customers,{" "}
+                <strong>{page.total_customers}</strong> customers,{" "}
                 <strong>{mins(effort || null)}</strong> logged against them.
                 {top3.length ? (
                   <>
@@ -261,7 +263,7 @@ export function Analytics({ range }: { range: Range }) {
               data={customers.data}
               empty={{ title: "No customer tagged", hint: "Add a customer on task rows to see this." }}
             >
-              {(rows) => (
+              {(page) => (
                 <div className="table-scroll" style={{ border: 0, boxShadow: "none" }}>
                   <table>
                     <thead>
@@ -273,7 +275,7 @@ export function Analytics({ range }: { range: Range }) {
                       </tr>
                     </thead>
                     <tbody>
-                      {rows.map((r) => (
+                      {page.items.map((r) => (
                         <tr key={r.customer}>
                           <td className="strong">{r.customer}</td>
                           <td className="num">{r.tasks}</td>
@@ -291,17 +293,18 @@ export function Analytics({ range }: { range: Range }) {
           <Card title="Concentration" sub="what share of all work the largest accounts take — a high number means concentration risk">
             <Async loading={customers.loading} error={customers.error} data={customers.data}
                    empty={{ title: "No customer tagged" }}>
-              {(rows) => {
-                const sorted = [...rows].sort((a, b) => b.effort_minutes - a.effort_minutes);
-                const top = sorted.slice(0, 2);
-                const rest = sorted.slice(2);
+              {(page) => {
+                const top = page.items.slice(0, 2);
+                const restCount = page.total_customers - top.length;
+                const restEffort =
+                  page.total_effort_minutes - top.reduce((s, r) => s + r.effort_minutes, 0);
                 return (
                   <Donut
                     slices={[
                       ...top.map((r) => ({ key: r.customer, label: r.customer,
                                            value: r.effort_minutes })),
-                      { key: "rest", label: `Everyone else (${rest.length})`,
-                        value: rest.reduce((s, r) => s + r.effort_minutes, 0) },
+                      { key: "rest", label: `Everyone else (${restCount})`,
+                        value: restEffort },
                     ]}
                     totalLabel="customer effort"
                     format={(n) => mins(n)}

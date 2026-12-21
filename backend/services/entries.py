@@ -15,7 +15,7 @@ from sqlalchemy.orm import selectinload
 import services.holidays as holidays_svc
 import services.leaves as leaves_svc
 from core.config import settings
-from core.dates import day_bounds_utc
+from core.dates import day_bounds_utc, today, week_bounds
 from core.orm import (
     DailyEntry,
     EntryItem,
@@ -187,8 +187,14 @@ async def get_plan(db: AsyncSession, member_id: int, on: date) -> DailyEntry | N
     )
 
 
+async def by_idempotency_key(db: AsyncSession, key: str) -> DailyEntry | None:
+    return await db.scalar(
+        _loaded(select(DailyEntry).where(DailyEntry.idempotency_key == key))
+    )
+
+
 async def create_plan(
-    db: AsyncSession, data: PlanIn, user_id: str | None
+    db: AsyncSession, data: PlanIn, user_id: str | None, *, source: str = "web"
 ) -> DailyEntry:
     if not await db.get(Member, data.member_id):
         raise err(422, "unknown_member", f"No member with id {data.member_id}.")
@@ -207,8 +213,9 @@ async def create_plan(
         # source) — this becomes the real plan rather than colliding with
         # that same slot.
         entry = existing
-        entry.source, entry.raw_text = "web", data.raw_text
+        entry.source, entry.raw_text = source, data.raw_text
         entry.created_by_user_id, entry.post_at = user_id, data.post_at
+        entry.idempotency_key = data.idempotency_key
         start = len(entry.items)
     else:
         entry = DailyEntry(
@@ -216,9 +223,10 @@ async def create_plan(
             entry_date=data.entry_date,
             kind="plan",
             raw_text=data.raw_text,
-            source="web",
+            source=source,
             created_by_user_id=user_id,
             post_at=data.post_at,
+            idempotency_key=data.idempotency_key,
         )
         db.add(entry)
         await db.flush()
@@ -271,6 +279,7 @@ async def create_update(
         source="web",
         created_by_user_id=user_id,
         post_at=data.post_at,
+        idempotency_key=data.idempotency_key,
     )
     db.add(entry)
     await db.flush()
@@ -472,7 +481,9 @@ async def today_status(
     all_active = {
         m: mid
         for mid, m in await db.execute(
-            select(Member.id, Member.display_name).where(Member.is_active.is_(True))
+            select(Member.id, Member.display_name).where(
+                Member.is_active.is_(True), Member.is_placeholder.is_(False)
+            )
         )
     }
     active = {m: mid for m, mid in all_active.items() if mid not in on_leave}
@@ -489,17 +500,15 @@ async def today_status(
     # exclusion `post_roll_call` applies before it decides whether to post.
     holidays = await holidays_svc.list_holidays(db)
     next_holiday = holidays[0] if holidays else None
-    holiday_today = (
-        next_holiday["name"]
-        if next_holiday and next_holiday["date"] == on.isoformat()
-        else None
-    )
+    # Checked directly: "is the next holiday today" missed `on` whenever it
+    # wasn't the soonest one (any date other than the real today).
+    holiday_today = await holidays_svc.holiday_name(db, on)
 
     done = sorted(n for n in planned if n in updated)
     pending = sorted(n for n in planned if n not in updated)
     no_plan = [] if holiday_today else sorted(n for n in active if n not in planned)
 
-    mine = next((n for n, mid in active.items() if mid == viewer_member_id), None)
+    mine = next((n for n, mid in all_active.items() if mid == viewer_member_id), None)
     plan_entry_id = planned[mine][1] if mine in planned else None
 
     planned_count = 0
@@ -541,9 +550,14 @@ async def today_status(
         "plan_entry_id": plan_entry_id,
         "planned_count": planned_count or 0,
         "updated_count": updated_count or 0,
+        "on_leave": viewer_member_id in on_leave,
     }
     return {
         "date": on.isoformat(),
+        # The team's calendar, so the client never derives "today" or the
+        # week from the browser clock.
+        "team_today": today().isoformat(),
+        "week_start": week_bounds(on)[0].isoformat(),
         "planned": len(planned),
         "updated": len(done),
         "awaiting_update": [{"member_id": planned[n][0], "member": n} for n in pending],
@@ -557,19 +571,25 @@ async def today_status(
 
 
 async def members_without_a_plan(db: AsyncSession, on: date) -> list[Member]:
-    """Active members with an email who haven't filed a plan today."""
+    """Active members with an email who haven't filed a plan today — nobody on
+    a company holiday, and not whoever's on leave."""
+    if await holidays_svc.holiday_name(db, on):
+        return []
     planned = select(DailyEntry.member_id).where(
         DailyEntry.entry_date == on,
         DailyEntry.kind == "plan",
         DailyEntry.source != "jira",
     )
+    on_leave = await leaves_svc.member_ids_on_leave(db, on)
     return list(
         await db.scalars(
             select(Member)
             .where(
                 Member.is_active.is_(True),
+                Member.is_placeholder.is_(False),
                 Member.email.isnot(None),
                 Member.id.notin_(planned),
+                Member.id.notin_(on_leave),
             )
             .order_by(Member.display_name)
         )

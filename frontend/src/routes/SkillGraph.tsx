@@ -57,7 +57,7 @@ function CategoryRadar({ skills, ratings }: { skills: Skill[]; ratings: SkillRat
       <RadarChart data={data}>
         <PolarGrid stroke="var(--line)" />
         <PolarAngleAxis dataKey="subject" tick={{ fill: "var(--ink-3)", fontSize: 11 }} />
-        <Radar dataKey="value" stroke="var(--accent-indigo)" fill="var(--accent-indigo)" fillOpacity={0.35} />
+        <Radar dataKey="value" stroke="var(--series-1)" fill="var(--series-1)" fillOpacity={0.35} />
       </RadarChart>
     </ResponsiveContainer>
   );
@@ -409,7 +409,7 @@ function MySkillsTab({ me }: { me: { id: number; display_name: string; role: str
                               title={`L${l} · ${LEVEL_LABELS[l]}`}
                               style={
                                 level === l
-                                  ? { background: LEVEL_COLORS[l - 1], color: "#fff", borderColor: "transparent" }
+                                  ? { background: LEVEL_COLORS[l - 1], color: l >= 3 ? "var(--on-accent)" : "var(--text)", borderColor: "transparent" }
                                   : undefined
                               }
                             >

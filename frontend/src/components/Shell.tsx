@@ -1,134 +1,74 @@
-import { NavLink, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
+import { NavLink, useLocation } from "react-router-dom";
+import { GROUP_LABELS, ROUTES, canSee, roleOf, type NavGroup, type RouteDef } from "../routeManifest";
+import { useTheme } from "../hooks/useTheme";
 import type { CurrentUser } from "../types";
+import { Icon } from "./Icon";
+import { onInflight } from "../api";
 
-interface NavItem {
-  to: string;
-  label: string;
-  title: string;
-  icon: ReactNode;
-  end?: boolean;
-  roles?: string[];
+/** The HackerEarth wordmark: the "h" mark plus lowercase "ackerearth", never
+ * recoloured (on dark it uses the official light asset). */
+export function Wordmark({ large = false }: { large?: boolean }) {
+  const [theme] = useTheme();
+  return (
+    <span className="wordmark" aria-label="HackerEarth" role="img">
+      <img
+        src={theme === "dark" ? "/hackerearth_logo_light.png" : "/hackerearth_logo.png"}
+        alt=""
+        width={large ? 32 : 22}
+        height={large ? 32 : 22}
+      />
+      <span aria-hidden="true">ackerearth</span>
+    </span>
+  );
 }
 
-/** Inline, single-stroke, sized to the text. An icon set would be another
- * dependency and another 40kB for nine glyphs. */
-const icon = (d: string) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
-       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={d} />
-  </svg>
-);
-
-/** Ordered by the question each screen answers: what am I doing today, how are
- * we doing, what exactly happened, who did it, what was asked of us, what does
- * it mean. Settings sits apart at the bottom. */
-const LINKS: NavItem[] = [
-  { to: "/my-day", label: "My day", title: "Plan today and report progress",
-    icon: icon("M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z") },
-  { to: "/weekly-plan", label: "Weekly plan",
-    title: "File Monday morning, report Friday afternoon",
-    icon: icon("M3 3v18h18M7 16l3-4 3 2 4-6") },
-  { to: "/", label: "Team Overview", end: true, title: "Headline numbers for the period",
-    icon: icon("M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z") },
-  { to: "/work-log", label: "All tickets", title: "Every ticket, filterable",
-    icon: icon("M4 5h16M4 12h16M4 19h10") },
-  { to: "/members", label: "Team Members", title: "Per-person workload and effort",
-    icon: icon("M16 20v-2a4 4 0 00-4-4H6a4 4 0 00-4 4v2M9 3a4 4 0 100 8 4 4 0 000-8zM22 20v-2a4 4 0 00-3-3.9") },
-  { to: "/quick-links", label: "Quick Links", title: "Your saved OKRs, references and dashboards",
-    icon: icon("M10 14a5 5 0 007 0l3-3a5 5 0 00-7-7l-1.5 1.5M14 10a5 5 0 00-7 0l-3 3a5 5 0 007 7l1.5-1.5") },
-  { to: "/requests", label: "Request streams", roles: ["admin"],
-    title: "Requests, assessments, programs and technical writing",
-    icon: icon("M4 6h16M4 11h16M4 16h9") },
-  { to: "/leaderboard", label: "Leaderboard", title: "Effort logged per person, by area",
-    icon: icon("M4 20V14M10 20V10M16 20V6M4 20h16") },
-  { to: "/skills", label: "Skill Graph", title: "Self-rated skills, team strengths and gaps",
-    icon: icon("M12 2l8 4.5v11L12 22l-8-4.5v-11z") },
-  { to: "/analytics", label: "Insights", roles: ["admin"],
-    title: "Delivery, timing, customers and data quality",
-    icon: icon("M3 3v18h18M7 15l4-5 3 3 5-7") },
-  { to: "/content-health", label: "Content Health",
-    title: "Candidate usage, feedback and topic coverage for the question library",
-    icon: icon("M12 21s-7-4.35-9.5-9A5.5 5.5 0 0112 6a5.5 5.5 0 019.5 6c-2.5 4.65-9.5 9-9.5 9z") },
-  { to: "/plan-board", label: "Plan board", roles: ["admin", "manager"],
-    title: "Who's filed a plan and logged an update today",
-    icon: icon("M3 10h18M7 3v4M17 3v4M5 6h14a2 2 0 012 2v12a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2zM7 14h2M11 14h2M15 14h2M7 17h2M11 17h2") },
-  { to: "/content-issue-analysis", label: "Content Issue Analysis",
-    title: "Valid/invalid/customer content issues from Jira, by week or month",
-    icon: icon("M12 9v4M12 17h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z") },
-  { to: "/utils", label: "Utils",
-    title: "MCQ Reviewer, skill taxonomy, and other setter tools",
-    icon: icon("M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z") },
-];
-
-const SETTINGS: NavItem = {
-  to: "/admin", label: "Settings", roles: ["admin"],
-  title: "People, work types and integrations",
-  icon: icon("M12 15a3 3 0 100-6 3 3 0 000 6zM19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-2.9 1.2V21a2 2 0 11-4 0v-.1A1.7 1.7 0 004.6 19l-.1.1a2 2 0 11-2.8-2.8l.1-.1A1.7 1.7 0 003 13.4H3a2 2 0 110-4h.1A1.7 1.7 0 004.9 6.6L4.8 6.5A2 2 0 117.6 3.7l.1.1a1.7 1.7 0 001.9.3H9.7A1.7 1.7 0 0010.8 2.5V2a2 2 0 114 0v.1a1.7 1.7 0 001.1 1.6 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9v.1a1.7 1.7 0 001.6 1.1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1.1z"),
-};
-
-/** Logo swaps with the theme — the dark mark reads on light surfaces and the
- * light mark on dark ones. */
-export function BrandLockup({ theme, large = false }: { theme: string; large?: boolean }) {
-  const size = large ? 52 : 34;
+/** Wordmark with the product name set apart beneath it (the kit forbids
+ * locking anything up with the wordmark itself). */
+export function BrandLockup({ large = false }: { theme?: string; large?: boolean }) {
   return (
     <div className={`brand${large ? " brand-large" : ""}`}>
-      <img
-        className="brand-logo"
-        src={theme === "dark" ? "/hackerearth_logo_light.png" : "/hackerearth_logo.png"}
-        alt="HackerEarth"
-        width={size}
-        height={size}
-      />
-      <span className="brand-text">
-        <span className="brand-sub">HackerEarth - Content</span>
-        <span className="brand-mark">Content Pulse</span>
-      </span>
+      <Wordmark large={large} />
+      <span className="brand-product">Content Pulse</span>
     </div>
   );
 }
 
-/** The picked date range lives in the URL (period/from/to) so a view is
- * linkable — but that means a bare `to="/members"` drops it on every tab
- * switch, since it's a fresh URL with no query string. Carry just those
- * three keys over; a page's own filters (status, member_id, ...) are that
- * page's business and shouldn't follow you to the next tab. */
-function Item({ link, allowed }: { link: NavItem; allowed: boolean }) {
+/** Nav links carry the picked range (period/from/to) so switching tabs
+ * doesn't reset it; a page's own filters stay with that page. */
+function Item({ route }: { route: RouteDef }) {
   const location = useLocation();
-  if (!allowed) return null;
-
   const search = new URLSearchParams(location.search);
   const carried = new URLSearchParams();
   for (const key of ["period", "from", "to"]) {
     const value = search.get(key);
     if (value) carried.set(key, value);
   }
-
   return (
     <NavLink
-      to={{ pathname: link.to, search: carried.toString() }}
-      end={link.end}
-      title={link.title}
+      to={{ pathname: route.path, search: carried.toString() }}
+      end={route.end}
+      title={route.description}
       className={({ isActive }) => `side-link${isActive ? " active" : ""}`}
     >
-      <span className="side-icon">{link.icon}</span>
-      <span>{link.label}</span>
+      {route.icon ? (
+        <span className="side-icon">
+          <Icon name={route.icon} size={18} />
+        </span>
+      ) : null}
+      <span>{route.label}</span>
     </NavLink>
   );
 }
 
-/** The application frame: a fixed sidebar for navigation, a top bar for
- * context and account.
- *
- * Navigation used to sit in the top bar alongside the brand, theme toggle, name
- * and sign-out — seven destinations on one line, with no room for an eighth. A
- * column gives each one a full row and puts the account controls somewhere they
- * stop competing with them.
- */
+const GROUPS: Exclude<NavGroup, "settings">[] = ["my-work", "team", "quality", "tools"];
+
+/** The application frame: grouped sidebar (a drawer below 1000px), sticky
+ * top bar with the period slot, sync state and account. Nav entries come
+ * from the route manifest, filtered by the person's effective role. */
 export function Shell({
   user,
-  theme,
-  onToggleTheme,
   onLogout,
   children,
   strip,
@@ -136,63 +76,127 @@ export function Shell({
   trailing,
 }: {
   user: CurrentUser;
-  theme: string;
-  onToggleTheme: () => void;
   onLogout: () => void;
   children: ReactNode;
   strip?: ReactNode;
+  /** Left of the bar: the period picker on range-aware pages. */
   aside?: ReactNode;
-  /** Sits on the right of the bar, immediately before the account controls —
-   *  for status that belongs with "who am I" rather than with the filters. */
+  /** Right of the bar, before the account controls (sync state). */
   trailing?: ReactNode;
 }) {
-  const role = user.member?.role;
+  const [theme, toggleTheme] = useTheme();
+  const [drawer, setDrawer] = useState(false);
+  const location = useLocation();
+  const role = roleOf(user);
+  const visible = ROUTES.filter((r) => r.label && canSee(r, role));
+  const settings = visible.find((r) => r.group === "settings");
+
+  // Close the drawer on navigation and on Esc.
+  useEffect(() => setDrawer(false), [location.pathname]);
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setDrawer(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer]);
+
   return (
-    <div className="shell">
-      {/* Hiding a link is convenience, not security — every route is gated
-          server-side too. */}
-      <aside className="sidebar">
+    <div className={`shell${drawer ? " drawer-open" : ""}`}>
+      <a className="skip-link" href="#main">
+        Skip to content
+      </a>
+      <aside className="sidebar" id="app-nav" aria-label="Main">
         <div className="sidebar-brand">
-          <BrandLockup theme={theme} />
+          <BrandLockup />
+          <button type="button" className="btn-quiet menu-btn" aria-label="Close menu" onClick={() => setDrawer(false)}>
+            <Icon name="close" />
+          </button>
         </div>
 
         <nav className="side-nav" aria-label="Sections">
-          {LINKS.map((l) => (
-            <Item key={l.to} link={l} allowed={!l.roles || (!!role && l.roles.includes(role))} />
-          ))}
+          {GROUPS.map((g) => {
+            const items = visible.filter((r) => r.group === g);
+            if (items.length === 0) return null;
+            return (
+              <div className="side-group" key={g} role="group" aria-labelledby={`nav-${g}`}>
+                <span className="side-group-label" id={`nav-${g}`}>
+                  {GROUP_LABELS[g]}
+                </span>
+                {items.map((r) => (
+                  <Item key={r.path} route={r} />
+                ))}
+              </div>
+            );
+          })}
         </nav>
 
         <div className="sidebar-foot">
-          <Item link={SETTINGS} allowed={!!role && SETTINGS.roles!.includes(role)} />
+          {settings ? <Item route={settings} /> : null}
           <button
+            type="button"
             className="side-link"
-            onClick={onToggleTheme}
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+            onClick={toggleTheme}
+            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
           >
-            <span className="side-icon" aria-hidden="true">{theme === "dark" ? "☾" : "☀"}</span>
-            <span>{theme === "dark" ? "Dark" : "Light"} theme</span>
+            <span className="side-icon">
+              <Icon name={theme === "dark" ? "sun" : "moon"} size={18} />
+            </span>
+            <span>{theme === "dark" ? "Light" : "Dark"} theme</span>
           </button>
         </div>
       </aside>
+      <div className="drawer-scrim" onClick={() => setDrawer(false)} aria-hidden="true" />
 
       <div className="shell-main">
+        <TopProgress />
         <header className="topbar">
+          <button
+            type="button"
+            className="btn-quiet menu-btn"
+            aria-label="Open menu"
+            aria-controls="app-nav"
+            aria-expanded={drawer}
+            onClick={() => setDrawer(true)}
+          >
+            <Icon name="menu" size={20} />
+          </button>
           {aside}
           <span className="topbar-spacer" />
           {trailing}
           <div className="user-chip">
             <strong>{user.member?.display_name ?? user.name ?? user.email}</strong>
-            {user.member ? <span className="user-role">{user.member.role}</span> : null}
-            <button className="section-action" onClick={onLogout}>Sign out</button>
+            <span className="user-role">{role}</span>
+            <button type="button" className="btn-quiet" onClick={onLogout} aria-label="Sign out" title="Sign out">
+              <Icon name="logout" />
+            </button>
           </div>
         </header>
 
-        {/* Pinned directly under the bar, so today's state is on every screen
-            rather than only the one you happened to open. */}
         {strip}
 
-        <main className="shell-content">{children}</main>
+        <main className="shell-content" id="main" tabIndex={-1}>
+          {children}
+        </main>
       </div>
     </div>
   );
+}
+
+/** A thin orange bar sweeping across the top while any API request is in
+ * flight. Waits 150ms before showing so fast responses never flash it. */
+function TopProgress() {
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const off = onInflight((n) => {
+      clearTimeout(timer);
+      if (n > 0) timer = setTimeout(() => setBusy(true), 150);
+      else setBusy(false);
+    });
+    return () => {
+      clearTimeout(timer);
+      off();
+    };
+  }, []);
+  return <div className={`top-progress${busy ? " is-busy" : ""}`} role="presentation" aria-hidden="true" />;
 }

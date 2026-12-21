@@ -34,20 +34,14 @@ async def _sync_jira_history() -> None:
     Without this the import is a point-in-time snapshot: 12 new tickets and 3
     edited effort values had already drifted a day after the first load.
     Unknown assignees become inactive members rather than being dropped, so
-    nothing silently vanishes from the totals.
+    nothing silently vanishes from the totals. Shares its lock with the
+    on-demand sync button (see `sync_history`), so the two never overlap.
     """
 
-    from scripts.backfill_jira import DEFAULT_FROM, run
+    from scripts.backfill_jira import sync_history
 
     try:
-        result = await run(
-            DEFAULT_FROM,
-            dry_run=False,
-            create_missing=True,
-            refresh=True,
-            incremental=True,
-        )
-        log.info("jira history sync: %s", result)
+        log.info("jira history sync: %s", await sync_history())
     except Exception:
         log.exception("jira history sync failed")
 
@@ -186,7 +180,12 @@ def _weekly_plan_status(phase: str):
 
 
 def start() -> AsyncIOScheduler:
-    s = AsyncIOScheduler(timezone=TZ)
+    # A deploy or a slow tick used to make APScheduler drop a run whose time
+    # had passed by more than its 1s default grace; an hour's grace runs it
+    # late instead, and coalesce folds a backlog into one run.
+    s = AsyncIOScheduler(
+        timezone=TZ, job_defaults={"misfire_grace_time": 3600, "coalesce": True}
+    )
     s.add_job(
         _sync_content_requests,
         IntervalTrigger(minutes=15),
@@ -194,14 +193,16 @@ def start() -> AsyncIOScheduler:
         max_instances=1,
         coalesce=True,
     )
-    # Every 15 days, not 6 hours — a month's candidate-usage numbers don't
+    # Twice a month, not 6 hours — a month's candidate-usage numbers don't
     # meaningfully change hour to hour, and a run can take a long time (many
     # slow Redash queries in sequence), so there's nothing to gain from a
-    # tighter cadence. Historical months (before this job's first run) are
-    # seeded once via `scripts.backfill_content_health`, not by this job.
+    # tighter cadence. A cron date, not `IntervalTrigger(days=15)`: an
+    # interval restarts its count on every deploy, so it never fired.
+    # Historical months (before this job's first run) are seeded once via
+    # `scripts.backfill_content_health`, not by this job.
     s.add_job(
         _sync_content_health,
-        IntervalTrigger(days=15),
+        CronTrigger(day="1,15", hour=3, minute=0, timezone=TZ),
         id="content_health",
         max_instances=1,
         coalesce=True,

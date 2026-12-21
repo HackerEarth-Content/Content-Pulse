@@ -137,7 +137,11 @@ async def upsert_ratings(
         )
     }
     for skill_id, level in ratings:
-        if row := existing.get(skill_id):
+        row = existing.get(skill_id)
+        if level == 0:
+            if row is not None:
+                await db.delete(row)
+        elif row is not None:
             row.level = level
         else:
             db.add(
@@ -158,7 +162,11 @@ async def team_matrix(db: AsyncSession) -> tuple[list[Skill], list[dict]]:
     members = list(
         await db.scalars(
             select(Member)
-            .where(Member.is_active.is_(True), Member.id.notin_(excluded or [-1]))
+            .where(
+                Member.is_active.is_(True),
+                Member.is_placeholder.is_(False),
+                Member.id.notin_(excluded or [-1]),
+            )
             .order_by(Member.display_name)
         )
     )

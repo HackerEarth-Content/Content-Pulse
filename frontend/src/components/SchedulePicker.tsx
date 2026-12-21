@@ -1,36 +1,48 @@
 import { useId, useState } from "react";
+import { dmyTime } from "../format";
 
-/** Local `YYYY-MM-DDTHH:MM`, the format `datetime-local` speaks.
- * Built from local parts rather than `toISOString()`, which converts to UTC and
- * would schedule an 8pm IST post for 2:30am. */
-function stamp(day: Date, hour: number, minute = 0): string {
-  const d = new Date(day);
-  d.setHours(hour, minute, 0, 0);
+/** Local `YYYY-MM-DDTHH:MM`, the format `datetime-local` speaks. Built from
+ * local parts: `toISOString()` is UTC and would shift the minimum by the offset. */
+function localStamp(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-const OPTIONS = [
-  { key: "now", label: "Post now", value: "", hint: "Goes out as soon as you save" },
-];
-
-/** When an entry should reach Jira and Slack — post now, or hold it for a
- * specific time you pick. */
+/** When an entry should reach Jira and Slack: now, or held for a time.
+ *
+ * `value` is an offset-aware ISO time (or "" for now). `onChange(iso, valid)`
+ * reports `valid=false` while "at a time" is picked without a usable future
+ * time, so the caller can block submit instead of silently posting now. */
 export function SchedulePicker({
   value,
   onChange,
 }: {
   value: string;
-  onChange: (next: string) => void;
+  onChange: (iso: string, valid: boolean) => void;
 }) {
   const id = useId();
-  const now = new Date();
-  const matched = OPTIONS.find((c) => c.value === value);
-  const [custom, setCustom] = useState(!matched);
+  const [custom, setCustom] = useState(value !== "");
+  // What the person typed, in their browser's local time.
+  const [local, setLocal] = useState(() => (value ? localStamp(new Date(value)) : ""));
 
-  const pick = (next: string) => {
+  const at = local ? new Date(local) : null;
+  const past = at !== null && at.getTime() <= Date.now();
+  const error = !custom ? null : !local ? "Pick a time." : past ? "That time has passed. Pick a later one." : null;
+
+  const chooseNow = () => {
     setCustom(false);
-    onChange(next);
+    onChange("", true);
+  };
+  const chooseCustom = () => {
+    setCustom(true);
+    const ok = at !== null && !past;
+    onChange(ok ? at!.toISOString() : "", ok);
+  };
+  const type = (next: string) => {
+    setLocal(next);
+    const d = next ? new Date(next) : null;
+    const ok = d !== null && !Number.isNaN(d.getTime()) && d.getTime() > Date.now();
+    onChange(ok ? d!.toISOString() : "", ok);
   };
 
   return (
@@ -38,31 +50,15 @@ export function SchedulePicker({
       <legend className="label">When should this go out?</legend>
 
       <div className="schedule-options">
-        {OPTIONS.map((c) => (
-          <label
-            key={c.key}
-            className={`schedule-option${!custom && matched?.key === c.key ? " selected" : ""}`}
-          >
-            <input
-              type="radio"
-              name={`${id}-when`}
-              checked={!custom && matched?.key === c.key}
-              onChange={() => pick(c.value)}
-            />
-            <span>
-              <span className="schedule-option-label">{c.label}</span>
-              <span className="muted">{c.hint}</span>
-            </span>
-          </label>
-        ))}
-
+        <label className={`schedule-option${!custom ? " selected" : ""}`}>
+          <input type="radio" name={`${id}-when`} checked={!custom} onChange={chooseNow} />
+          <span>
+            <span className="schedule-option-label">Post now</span>
+            <span className="muted">Goes out as soon as you save</span>
+          </span>
+        </label>
         <label className={`schedule-option${custom ? " selected" : ""}`}>
-          <input
-            type="radio"
-            name={`${id}-when`}
-            checked={custom}
-            onChange={() => setCustom(true)}
-          />
+          <input type="radio" name={`${id}-when`} checked={custom} onChange={chooseCustom} />
           <span>
             <span className="schedule-option-label">At a specific time</span>
             <span className="muted">Choose the date and time</span>
@@ -77,20 +73,17 @@ export function SchedulePicker({
             id={`${id}-at`}
             className="field"
             type="datetime-local"
-            value={value}
-            min={stamp(now, now.getHours(), now.getMinutes())}
-            onChange={(e) => onChange(e.target.value)}
+            value={local}
+            min={localStamp(new Date())}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={`${id}-summary`}
+            onChange={(e) => type(e.target.value)}
           />
         </div>
       ) : null}
 
-      <p className="schedule-summary" aria-live="polite">
-        {value
-          ? `Held until ${new Date(value).toLocaleString(undefined, {
-              weekday: "short", day: "numeric", month: "short",
-              hour: "numeric", minute: "2-digit",
-            })}.`
-          : "Nothing is held back — this posts straight away."}
+      <p id={`${id}-summary`} className={error ? "field-error" : "schedule-summary"} aria-live="polite">
+        {error ?? (custom && at ? `Held until ${dmyTime(at.toISOString())} IST.` : "Nothing is held back. This posts straight away.")}
       </p>
     </fieldset>
   );

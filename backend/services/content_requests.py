@@ -8,14 +8,15 @@ timer instead, which also makes created-vs-resolved trends possible at all.
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from core.config import settings
 from core.database import Session
 from core.orm import ContentRequest, SyncCursor
+from core.sync_state import sync_run
 from integrations.jira import JiraDisabled, _client, _explain, config
 
 log = logging.getLogger(__name__)
@@ -32,6 +33,10 @@ FIELDS = (
     "labels,issuetype,duedate,resolutiondate"
 )
 JQL = 'project = {project} AND issuetype = "Content Requests" ORDER BY created DESC'
+
+
+def _utc(v):
+    return v.replace(tzinfo=UTC) if isinstance(v, datetime) else v
 
 
 def _dt(value: str | None) -> datetime | None:
@@ -63,7 +68,15 @@ def _row(issue: dict) -> dict:
 
 
 async def sync(force: bool = False) -> dict:
-    """Paginate the board and upsert. Safe to run on a timer or on demand."""
+    """Paginate the board and upsert. Safe to run on a timer or on demand; a
+    second caller while one runs gets `started: False`."""
+    async with sync_run(CURSOR) as started:
+        if not started:
+            return {"started": False, "reason": "running"}
+        return {"started": True, **await _sync(force)}
+
+
+async def _sync(force: bool) -> dict:
     async with Session() as db:
         try:
             cfg = await config(db)
@@ -77,19 +90,21 @@ async def sync(force: bool = False) -> dict:
         if not force and cursor and cursor.last_status == "auth_failed":
             return {"ok": False, "reason": cursor.last_error, "skipped": True}
 
-        rows, start, seen = [], 0, set()
+        rows, seen = [], set()
         try:
             async with _client() as c:
+                # /search/jql pages with nextPageToken/isLast, not startAt/total
+                # (trusting `total` stopped after the first 100).
+                page_token: str | None = None
                 while True:
-                    r = await c.get(
-                        "/rest/api/3/search/jql",
-                        params={
-                            "jql": JQL.format(project=cfg["project_key"]),
-                            "startAt": start,
-                            "maxResults": 100,
-                            "fields": FIELDS,
-                        },
-                    )
+                    params = {
+                        "jql": JQL.format(project=cfg["project_key"]),
+                        "maxResults": 100,
+                        "fields": FIELDS,
+                    }
+                    if page_token:
+                        params["nextPageToken"] = page_token
+                    r = await c.get("/rest/api/3/search/jql", params=params)
                     if r.status_code >= 400:
                         raise RuntimeError(_explain(r))
                     body = r.json()
@@ -98,8 +113,8 @@ async def sync(force: bool = False) -> dict:
                         if issue["key"] not in seen:
                             seen.add(issue["key"])
                             rows.append(_row(issue))
-                    start += len(issues)
-                    if not issues or start >= body.get("total", 0):
+                    page_token = body.get("nextPageToken")
+                    if body.get("isLast", True) or not page_token or not issues:
                         break
 
                 # /search/jql answers 200 {"issues": []} when the credentials
@@ -126,9 +141,18 @@ async def sync(force: bool = False) -> dict:
                     set_={k: v for k, v in row.items() if k != "issue_key"},
                 )
             )
+        # Full mirror: a key Jira no longer returns was deleted or re-typed
+        # there. Skipped on an empty result (more likely a bad response).
+        purged = 0
+        if seen:
+            purged = (
+                await db.execute(
+                    delete(ContentRequest).where(ContentRequest.issue_key.not_in(seen))
+                )
+            ).rowcount
         await _mark(db, "ok", None)
         await db.commit()
-        return {"ok": True, "synced": len(rows)}
+        return {"ok": True, "synced": len(rows), "purged": purged}
 
 
 async def _mark(db, status: str, error: str | None) -> None:
@@ -194,7 +218,8 @@ async def query(
     return {
         "items": [
             {
-                k: getattr(r, k)
+                # Jira instants stored as naive UTC: send them with an offset.
+                k: _utc(getattr(r, k))
                 for k in (
                     "issue_key",
                     "summary",

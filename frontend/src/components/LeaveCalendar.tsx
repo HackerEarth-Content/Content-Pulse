@@ -1,5 +1,12 @@
 import { useState } from "react";
-import { today } from "../format";
+import { monYear, teamToday } from "../format";
+
+const Chevron = ({ back }: { back?: boolean }) => (
+  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8"
+       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={back ? "M15 6l-6 6 6 6" : "M9 6l6 6-6 6"} />
+  </svg>
+);
 
 const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -26,17 +33,18 @@ function monthMatrix(year: number, month: number): (string | null)[][] {
 export function LeaveCalendar({
   selected,
   onToggle,
+  disabled = false,
 }: {
   selected: string[];
   onToggle: (iso: string) => void;
+  disabled?: boolean;
 }) {
-  const min = today();
+  const min = teamToday();
   const [minYear, minMonth] = min.split("-").map(Number);
   const [cursor, setCursor] = useState({ year: minYear, month: minMonth - 1 });
 
   const atFloor = cursor.year === minYear && cursor.month === minMonth - 1;
-  const label = new Date(cursor.year, cursor.month, 1)
-    .toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const label = monYear(`${cursor.year}-${String(cursor.month + 1).padStart(2, "0")}`);
 
   const step = (delta: number) =>
     setCursor(({ year, month }) => {
@@ -54,7 +62,7 @@ export function LeaveCalendar({
           disabled={atFloor}
           onClick={() => step(-1)}
         >
-          ‹
+          <Chevron back />
         </button>
         <span className="leave-cal-label">{label}</span>
         <button
@@ -63,7 +71,7 @@ export function LeaveCalendar({
           aria-label="Next month"
           onClick={() => step(1)}
         >
-          ›
+          <Chevron />
         </button>
       </div>
 
@@ -87,7 +95,8 @@ export function LeaveCalendar({
                 type="button"
                 key={iso}
                 className={`leave-cal-day${isSelected ? " is-selected" : ""}${iso === min ? " is-today" : ""}${isWeekend ? " is-weekend" : ""}`}
-                disabled={isPast || isWeekend}
+                disabled={disabled || isPast || isWeekend}
+                aria-label={`${Number(iso.slice(8))} ${label}${isSelected ? ", on leave" : ""}`}
                 onClick={() => onToggle(iso)}
                 aria-pressed={isSelected}
               >

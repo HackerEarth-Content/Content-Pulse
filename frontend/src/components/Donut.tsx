@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
-import { CATEGORICAL, DONUT, MUTED, TOOLTIP } from "../charts";
+import { CATEGORICAL, DONUT, MUTED, TOOLTIP, useReducedMotion } from "../charts";
+import { num, pct } from "../format";
 
 export interface Slice {
   key: string;
@@ -19,7 +20,7 @@ export function Donut({
   slices,
   total,
   totalLabel,
-  format = (n) => n.toLocaleString(),
+  format = (n) => num(n),
   onSelect,
   selected,
   height = 240,
@@ -53,6 +54,7 @@ export function Donut({
 
   const sum = total ?? data.reduce((s, d) => s + d.value, 0);
   const gradientId = useId();
+  const reduced = useReducedMotion();
 
   return (
     <div className="donut">
@@ -76,7 +78,7 @@ export function Donut({
             innerRadius={DONUT.innerRadius}
             outerRadius={DONUT.outerRadius}
             paddingAngle={DONUT.paddingAngle}
-            isAnimationActive
+            isAnimationActive={!reduced}
             animationDuration={700}
             animationEasing="ease-out"
             onClick={(d: { key?: string }) => d.key && onSelect?.(d.key)}
@@ -96,14 +98,18 @@ export function Donut({
           <Tooltip
             formatter={(v: number, name: string) => [format(v), name]}
             contentStyle={TOOLTIP}
+            wrapperStyle={{ zIndex: 3 }}
           />
         </PieChart>
       </ResponsiveContainer>
 
       {/* The hole carries the total, so the chart answers "how much" as well as
           "what share" without a second tile. */}
-      <div className="donut-centre" aria-hidden>
-        <span className="donut-total">{format(sum)}</span>
+      <div className="donut-centre" aria-hidden style={{ height }}>
+        {/* Shrink long totals ("1,204h 30m") so they stay inside the hole. */}
+        <span className="donut-total" style={{ fontSize: Math.min(24, Math.floor(170 / Math.max(format(sum).length, 1))) }}>
+          {format(sum)}
+        </span>
         {totalLabel ? <span className="donut-caption">{totalLabel}</span> : null}
       </div>
 
@@ -122,7 +128,7 @@ export function Donut({
               <span className="donut-name">{d.label}</span>
               <span className="donut-value mono">{format(d.value)}</span>
               <span className="donut-share mono">
-                {sum ? `${Math.round((d.value / sum) * 100)}%` : "—"}
+                {sum ? pct(d.value / sum) : "—"}
               </span>
             </button>
           </li>

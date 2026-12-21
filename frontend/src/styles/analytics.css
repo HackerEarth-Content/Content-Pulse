@@ -1,0 +1,261 @@
+/* Analytics pages: Content issues, Content health, Overview, Insights,
+ * members, requests, plan board, work log. Tokens only (theme.css). */
+
+/* One reading of the numbers, above them. */
+.headline {
+  margin: 0 0 var(--space-6);
+  max-width: 72ch;
+  font-size: 18px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.headline strong {
+  color: var(--text);
+  font-weight: 500;
+}
+
+/* ‹ This week › stepper + jump + unit switch, in the page header. */
+.period-bar {
+  margin-bottom: var(--space-6);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-input);
+  background: var(--bg-card);
+  padding: 2px;
+}
+.stepper-label {
+  min-width: 9.5em;
+  text-align: center;
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.period-bar .field-wrap {
+  margin: 0;
+}
+.period-bar .field {
+  width: auto;
+  min-height: 34px;
+  padding: var(--space-1) var(--space-2);
+}
+
+/* A stat that needs someone to act: orange tick, never orange text. */
+.stat--action .stat-frame {
+  background: linear-gradient(var(--cta), var(--cta)) left bottom / 100% 2px no-repeat;
+}
+
+.stats-gap {
+  margin-bottom: var(--space-6);
+}
+
+/* Week view: one 100% bar, labelled on the chart. */
+.split-bar {
+  display: flex;
+  height: 32px;
+  border-radius: var(--r-tag);
+  overflow: hidden;
+  background: var(--bg-sunken);
+}
+.split-seg {
+  min-width: 2px;
+  transition: flex-grow var(--dur-base) var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .split-seg {
+    transition: none;
+  }
+}
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin-top: var(--space-3);
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-ui);
+}
+.legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex: none;
+}
+.legend-value {
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  color: var(--text-muted);
+}
+
+/* Ticket keys as mono chips; "+N more" expands in place. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.chip {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  padding: 1px var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-tag);
+  color: var(--accent);
+  background: transparent;
+  text-decoration: none;
+  white-space: nowrap;
+}
+a.chip:hover {
+  border-color: var(--accent);
+}
+button.chip {
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  cursor: pointer;
+  color: var(--text-muted);
+}
+button.chip:hover {
+  color: var(--text);
+}
+.cell-sub {
+  display: block;
+  font-size: var(--fs-small);
+  color: var(--text-muted);
+}
+
+/* Small inline figures: a value and a mono label. */
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  margin: 0;
+}
+.figure {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.figure dt {
+  order: 2;
+  font-family: var(--font-mono);
+  font-size: var(--fs-eyebrow);
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.figure dd {
+  order: 1;
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--fs-h3);
+  font-variant-numeric: tabular-nums;
+  color: var(--stat);
+}
+.figure--alert dd {
+  color: var(--state-error-ink);
+}
+
+/* Drill-down panel under a ranked list. */
+.drill {
+  margin-top: var(--space-4);
+}
+.drill-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.drill-summary {
+  margin: var(--space-1) 0 0;
+  font-size: var(--fs-body);
+  color: var(--text-muted);
+}
+.drill-summary strong {
+  color: var(--text);
+  font-weight: 500;
+}
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-4) 0;
+}
+
+.section-gap {
+  margin-top: var(--space-4);
+}
+.card-foot {
+  margin: var(--space-3) 0 0;
+  font-size: var(--fs-small);
+  color: var(--text-muted);
+}
+
+/* Work log / content requests pager. */
+.pager {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+  font-size: var(--fs-ui);
+  color: var(--text-muted);
+}
+.pager-spacer {
+  flex: 1;
+}
+
+/* Heatmap cell shade = share of the busiest cell (--heat set inline, 0–1). */
+.heat-cell {
+  background: color-mix(in oklab, var(--series-1) calc(var(--heat, 0) * 55%), transparent);
+}
+
+@media (max-width: 640px) {
+  .headline {
+    font-size: var(--fs-body);
+  }
+  .period-bar {
+    width: 100%;
+  }
+  .stepper {
+    flex: 1;
+    justify-content: space-between;
+  }
+  .stepper-label {
+    min-width: 0;
+  }
+}
+
+/* Ranked, selectable list (Content health question types). */
+.rank-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.rank-row {
+  display: grid; grid-template-columns: minmax(8em, 14em) 1fr 5em; gap: var(--space-3); align-items: center;
+  width: 100%; padding: var(--space-2) var(--space-3); border: 1px solid transparent; border-radius: var(--r-input);
+  background: none; font: inherit; color: var(--text); text-align: left; cursor: pointer;
+}
+.rank-row:hover { background: var(--bg-sunken); }
+.rank-row[aria-pressed="true"] { border-color: var(--signal); background: var(--signal-soft); }
+.rank-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rank-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rank-track { height: 8px; border-radius: var(--r-pill); background: var(--bg-sunken); overflow: hidden; }
+.rank-fill { display: block; height: 100%; background: var(--series-1); border-radius: inherit; transform-origin: left; animation: rank-grow 650ms var(--ease-out) both; transition: background-color var(--dur-fast) ease; }
+.rank-row[aria-pressed="true"] .rank-fill { background: var(--signal); }
+.rank-value { text-align: right; font-family: var(--font-mono); font-size: var(--fs-small); font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  .rank-row { grid-template-columns: 1fr auto; }
+  .rank-track { grid-column: 1 / -1; grid-row: 2; }
+}
+.stat--action .stat-frame::after { width: 100%; }

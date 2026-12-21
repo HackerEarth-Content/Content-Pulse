@@ -10,14 +10,15 @@ review belongs to the library question, not to whichever event pulled it in.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
-
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
@@ -50,6 +51,32 @@ SLUG_PATTERNS = (
     re.compile(r"/recruiter/([a-z0-9-]+)/?", re.I),
     re.compile(r"/challenges/test/([a-z0-9-]+)/?", re.I),
 )
+
+
+# Slack pings run after the response, not inside it: a slow or failing Slack
+# call used to hold up (and time out) the write that triggered it. Strong
+# refs, or the loop may garbage-collect a task mid-flight.
+_pending: set[asyncio.Task] = set()
+
+
+def _notify(member: Member, text: str) -> None:
+    task = asyncio.create_task(notify_review(member, text))
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
+
+
+class StaleReview(Exception):
+    """The row changed after the client loaded it — a 409, so the reviewer
+    sees the newer verdict instead of silently overwriting it."""
+
+
+def _check_fresh(reviews: list[QuestionReview], expected: datetime | None) -> None:
+    if expected is None:
+        return
+    if expected.tzinfo is not None:
+        expected = expected.astimezone(timezone.utc).replace(tzinfo=None)
+    if any(qr.updated_at and qr.updated_at > expected for qr in reviews):
+        raise StaleReview()
 
 
 def _now() -> datetime:
@@ -197,12 +224,17 @@ def _to_row(qr: QuestionReview, members: dict[int, Member]) -> QuestionRow:
         l2_status=qr.l2_status,
         l2_comments=qr.l2_comments,
         l2_verdict=qr.l2_verdict,
+        updated_at=qr.updated_at,
     )
 
 
 async def _rows_for(
     db: AsyncSession, reviews: list[QuestionReview]
 ) -> list[QuestionRow]:
+    # Re-read after a write: `updated_at` is set by the database, so the
+    # in-memory copy is expired and can't be lazy-loaded in async code.
+    ids = [qr.setter_template_id for qr in reviews]
+    reviews = await _get_or_create(db, ids)
     members = await _members_by_id(db, _member_ids(reviews))
     return [_to_row(qr, members) for qr in reviews]
 
@@ -243,13 +275,17 @@ async def get_event_review(
             _apply_redash_fields(
                 by_id[int(redash_row["Setter Template ID"])], redash_row, now
             )
-        db.add(
-            EventReviewSync(
+        # Two people opening a new slug at once both get here; the loser's
+        # insert is a no-op instead of a unique-violation 500.
+        await db.execute(
+            insert(EventReviewSync)
+            .values(
                 event_slug=slug,
                 setter_template_ids=ids,
                 synced_at=now,
                 created_by_member_id=actor.id if actor else None,
             )
+            .on_conflict_do_nothing(index_elements=["event_slug"])
         )
         await db.commit()
     else:
@@ -284,32 +320,49 @@ async def get_event_review(
     )
 
 
-async def _get_or_create(db: AsyncSession, ids: list[int]) -> list[QuestionReview]:
-    existing = {
-        qr.setter_template_id: qr
-        for qr in await db.scalars(
-            select(QuestionReview).where(QuestionReview.setter_template_id.in_(ids))
-        )
-    }
-    out = []
-    for stid in ids:
-        qr = existing.get(stid)
-        if qr is None:
-            qr = QuestionReview(setter_template_id=stid)
-            db.add(qr)
-        out.append(qr)
-    return out
+async def _get_or_create(
+    db: AsyncSession, ids: list[int], *, lock: bool = False
+) -> list[QuestionReview]:
+    """Rows for `ids`, in order, creating any that don't exist yet. Insert
+    ON CONFLICT DO NOTHING then read, so two first-time opens of one slug
+    don't race into a unique violation. `lock` takes FOR UPDATE row locks for
+    a write path's status checks."""
+    if not ids:
+        return []
+    await db.execute(
+        insert(QuestionReview)
+        .values([{"setter_template_id": i} for i in dict.fromkeys(ids)])
+        .on_conflict_do_nothing(index_elements=["setter_template_id"])
+    )
+    q = (
+        select(QuestionReview)
+        .where(QuestionReview.setter_template_id.in_(ids))
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        q = q.with_for_update()
+    by_id = {qr.setter_template_id: qr for qr in await db.scalars(q)}
+    return [by_id[i] for i in ids]
 
 
 async def submit_verdict(
     db: AsyncSession, actor: Member, payload: SubmitIn, is_lead: bool = False
 ) -> list[QuestionRow]:
-    reviews = await _get_or_create(db, payload.setter_template_ids)
+    reviews = await _get_or_create(db, payload.setter_template_ids, lock=True)
     # A bulk submit is fine for your own queue; touching rows assigned to
-    # someone else (or nobody) in bulk stays a lead's call.
-    if len(reviews) > 1 and not is_lead:
-        if any(qr.l1_assignee_id != actor.id for qr in reviews):
+    # someone else (or nobody) in bulk stays a lead's call. A single row may
+    # be submitted by its assignee, or by anyone while it's unassigned (the
+    # submit claims it) — never over someone else's assignment.
+    if not is_lead:
+        allowed = (actor.id,) if len(reviews) > 1 else (actor.id, None)
+        if any(qr.l1_assignee_id not in allowed for qr in reviews):
+            await db.rollback()
             raise NotYourReview()
+    try:
+        _check_fresh(reviews, payload.expected_updated_at)
+    except StaleReview:
+        await db.rollback()
+        raise
     now = _now()
     comment = payload.note or (
         "No issue found." if payload.status == "no_issue_found" else ""
@@ -347,31 +400,43 @@ class NeedsL1First(Exception):
 async def assign(
     db: AsyncSession, actor: Member, payload: AssignIn
 ) -> list[QuestionRow]:
-    reviews = await _get_or_create(db, payload.setter_template_ids)
+    reviews = await _get_or_create(db, payload.setter_template_ids, lock=True)
     member = (await _members_by_id(db, {payload.member_id})).get(payload.member_id)
     if member is None:
+        await db.rollback()
         raise ValueError("Unknown member")
     if payload.level == "l2" and any(qr.l1_assignee_id is None for qr in reviews):
+        await db.rollback()
         raise NeedsL1First()
 
+    # Re-assigning to the same person is a no-op (no reset, no ping), and a
+    # finished review keeps its result when only the owner changes.
+    changed = []
     for qr in reviews:
         if payload.level == "l1":
+            if qr.l1_assignee_id == member.id:
+                continue
             qr.l1_assignee_id = member.id
-            qr.l1_status = "not_started"
+            if qr.l1_status != "done":
+                qr.l1_status = "not_started"
         else:
+            if qr.l2_assignee_id == member.id:
+                continue
             qr.l2_assignee_id = member.id
-            qr.l2_status = "pending"
-            qr.l2_comments = None
+            if qr.l2_status != "done":
+                qr.l2_status = "pending"
+                qr.l2_comments = None
+        changed.append(qr)
     await db.commit()
 
-    if member.id != actor.id:  # assigning yourself isn't news to anyone
+    if changed and member.id != actor.id:  # assigning yourself isn't news
         if payload.level == "l1":
-            text = f"{_esc(actor.display_name)} assigned you L1 review of {_plural(len(reviews))} {_where(payload.event_slug)}."
+            text = f"{_esc(actor.display_name)} assigned you L1 review of {_plural(len(changed))} {_where(payload.event_slug)}."
         else:
-            text = f"{_esc(actor.display_name)} assigned you L2 review of {_plural(len(reviews))} {_where(payload.event_slug)}."
-            if tally := _verdict_tally(qr.last_verdict for qr in reviews):
+            text = f"{_esc(actor.display_name)} assigned you L2 review of {_plural(len(changed))} {_where(payload.event_slug)}."
+            if tally := _verdict_tally(qr.last_verdict for qr in changed):
                 text += f" L1 found: {tally}."
-        await notify_review(member, text)
+        _notify(member, text)
 
     return await _rows_for(db, reviews)
 
@@ -379,7 +444,12 @@ async def assign(
 async def claim(
     db: AsyncSession, actor: Member, payload: ClaimIn, is_lead: bool
 ) -> QuestionRow:
-    qr = await db.get(QuestionReview, payload.setter_template_id)
+    qr = await db.get(
+        QuestionReview,
+        payload.setter_template_id,
+        with_for_update=True,
+        populate_existing=True,
+    )
     if qr is None:
         raise ValueError("Not found")
     if payload.level == "l1":
@@ -413,17 +483,23 @@ async def l2_submit(
 ) -> list[QuestionRow]:
     reviews = list(
         await db.scalars(
-            select(QuestionReview).where(
-                QuestionReview.setter_template_id.in_(payload.setter_template_ids)
-            )
+            select(QuestionReview)
+            .where(QuestionReview.setter_template_id.in_(payload.setter_template_ids))
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     )
-    if len(reviews) != len(set(payload.setter_template_ids)):
-        raise ValueError("Not found")
-    if not is_lead and any(qr.l2_assignee_id != actor.id for qr in reviews):
-        raise NotYourReview()
-    if any(qr.l2_status not in ("pending", "in_progress") for qr in reviews):
-        raise NotSubmittable()
+    try:
+        if len(reviews) != len(set(payload.setter_template_ids)):
+            raise ValueError("Not found")
+        if not is_lead and any(qr.l2_assignee_id != actor.id for qr in reviews):
+            raise NotYourReview()
+        _check_fresh(reviews, payload.expected_updated_at)
+        if any(qr.l2_status not in ("pending", "in_progress") for qr in reviews):
+            raise NotSubmittable()
+    except Exception:
+        await db.rollback()
+        raise
 
     now = _now()
     comment = (payload.comment or "").strip() or (
@@ -460,25 +536,31 @@ async def l2_submit(
             f"{_where(slug)}: {_verdict_tally(qr.l2_verdict for qr in reviews)}."
         )
         for member in (await _members_by_id(db, l1_people)).values():
-            await notify_review(member, text)
+            _notify(member, text)
     return await _rows_for(db, reviews)
 
 
 async def reassign_l2(
     db: AsyncSession, actor: Member, payload: ReassignL2In
 ) -> QuestionRow:
-    qr = await db.get(QuestionReview, payload.setter_template_id)
+    qr = await db.get(
+        QuestionReview,
+        payload.setter_template_id,
+        with_for_update=True,
+        populate_existing=True,
+    )
     if qr is None:
         raise ValueError("Not found")
     member = (await _members_by_id(db, {payload.member_id})).get(payload.member_id)
     if member is None:
+        await db.rollback()
         raise ValueError("Unknown member")
     qr.l2_assignee_id = member.id
     qr.l2_status = "pending"
     qr.l2_comments = None
     await db.commit()
     if member.id != actor.id:
-        await notify_review(
+        _notify(
             member,
             f"{_esc(actor.display_name)} re-assigned you L2 review of "
             f'{_plural(1)} {_where(qr.last_reviewed_slug)}: "{_esc(qr.title)}".',

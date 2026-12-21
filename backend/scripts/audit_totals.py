@@ -119,7 +119,12 @@ async def audit_people(db) -> None:
                 )
                 .join(DailyEntry, DailyEntry.member_id == Member.id)
                 .join(EntryItem, EntryItem.entry_id == DailyEntry.id)
-                .where(DailyEntry.entry_date.between(frm, to))
+                .where(
+                    DailyEntry.entry_date.between(frm, to),
+                    # The "Unassigned" placeholder is a bucket, not a person,
+                    # so the per-person view deliberately leaves it out.
+                    Member.is_placeholder.is_(False),
+                )
                 .group_by(Member.id, Member.display_name, Member.is_active)
                 .order_by(func.count(EntryItem.id).desc())
             )

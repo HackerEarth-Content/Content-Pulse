@@ -6,6 +6,7 @@ import { Donut } from "../components/Donut";
 import { RankedBars } from "../components/RankedBars";
 import { shadeFor } from "../charts";
 import type { McqDistributionGroup, McqReviewJobDetail, McqReviewJobSummary } from "../types";
+import { Icon } from "../components/Icon";
 
 const STAGES = [
   { key: "uploaded", label: "Uploaded" },
@@ -153,7 +154,7 @@ function UploadForm({ onUploaded }: { onUploaded: (job: McqReviewJobSummary) => 
 
       {file ? (
         <div className="mcq-file-chip" style={{ marginTop: 12 }}>
-          <span className="mcq-file-icon" aria-hidden>📄</span>
+          <span className="mcq-file-icon"><Icon name="file" size={18} /></span>
           <span className="mcq-file-name">{file.name}</span>
           <button
             type="button"
@@ -161,7 +162,7 @@ function UploadForm({ onUploaded }: { onUploaded: (job: McqReviewJobSummary) => 
             aria-label={`Remove ${file.name}`}
             onClick={clear}
           >
-            ✕
+            <Icon name="close" />
           </button>
         </div>
       ) : (
@@ -215,7 +216,7 @@ function ProgressPanel({ job }: { job: McqReviewJobDetail }) {
         {STAGES.map((s, i) => (
           <div key={s.key} style={{ display: "flex", alignItems: "center", gap: 10, opacity: i <= stageIndex ? 1 : 0.4 }}>
             {i < stageIndex ? (
-              <span>✓</span>
+              <Icon name="check" />
             ) : i === stageIndex ? (
               <svg className="spin" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
                    strokeWidth="2.6" strokeLinecap="round" aria-hidden="true">
@@ -337,7 +338,7 @@ function Insights({ job }: { job: McqReviewJobDetail }) {
 
       {topIssues.length > 0 ? (
         <>
-          <SectionHeading title="Most frequent issues" color="var(--accent-violet, var(--accent-indigo))" />
+          <SectionHeading title="Most frequent issues" color="var(--accent)" />
           <div className="card">
             <RankedBars
               items={topIssues.map(([name, info]) => ({

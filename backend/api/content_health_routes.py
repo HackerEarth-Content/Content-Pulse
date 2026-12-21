@@ -1,16 +1,33 @@
 from datetime import date
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.database import get_session
+from core.database import engine, get_session
 from core.dates import month_bounds
+from core.deps import require_role
 from core.users import current_user
 from services import content_health as ch
 
 router = APIRouter(
     prefix="/api", tags=["content-health"], dependencies=[Depends(current_user)]
 )
+
+
+leads_only = Depends(require_role())
+
+
+async def sync_running(key: str) -> bool:
+    """Whether a core.sync_state run holds `key` right now. Probes the same
+    advisory lock and lets it go at once, so a crashed run's stale 'running'
+    row never blocks a fresh start."""
+    async with engine.connect() as conn, conn.begin():
+        got = await conn.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtext(:k))"),
+            {"k": f"sync:{key}"},
+        )
+    return not got
 
 
 @router.get("/content-health/overview")
@@ -42,7 +59,7 @@ async def content_health_companies(
     return await ch.top_companies(db, problem_type, frm, to)
 
 
-@router.post("/integrations/redash/sync")
+@router.post("/integrations/redash/sync", dependencies=[leads_only])
 async def sync_redash(
     background: BackgroundTasks,
     frm: date = Query(..., alias="from"),
@@ -58,7 +75,13 @@ async def sync_redash(
     alongside the real month with zeroed test counts."""
     if (frm, to) != month_bounds(frm):
         raise HTTPException(
-            422, "from/to must be the first and last day of one calendar month"
+            422,
+            {
+                "code": "validation",
+                "detail": "Pick one whole calendar month (first to last day).",
+            },
         )
+    if await sync_running(ch.CURSOR):
+        return {"started": False, "reason": "running"}
     background.add_task(ch.sync, frm, to)
     return {"started": True}

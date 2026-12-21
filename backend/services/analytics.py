@@ -12,10 +12,21 @@ dashboard's totals drift.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, timedelta
 
-from sqlalchemy import Select, and_, case, distinct, func, or_, select
+from sqlalchemy import (
+    Date,
+    Select,
+    and_,
+    case,
+    cast,
+    distinct,
+    exists,
+    func,
+    or_,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dates import TZ, day_bounds_utc
@@ -31,12 +42,15 @@ from core.orm import (
     TaskType,
     entry_item_question_types,
 )
+from services import holidays as holidays_svc
+from services import leaves as leaves_svc
 
 
 @dataclass(frozen=True)
 class Scope:
-    frm: date
-    to: date
+    # None on both = no date bound (point-in-time views: due risk, aging).
+    frm: date | None
+    to: date | None
     member_id: int | None = None
     task_type_id: int | None = None
     pipeline: str | None = None
@@ -47,9 +61,41 @@ class Scope:
 # through it — see cycle_time().
 RETROACTIVE_MINUTES = 2
 
+# Internal work buckets — everything else in AREA_LABELS is a request stream.
+INTERNAL_AREAS = {"content_task", "creation_and_review", "tce_subtask"}
+ACTIVE_STATUSES = ("open", "in_progress", "blocked")
+
+
+def areas() -> list[dict]:
+    """The one area taxonomy. Keys match `Scope.area` and every `area` a
+    breakdown returns, so a slice and its drill-down always agree."""
+    return [
+        {"key": k, "label": v, "is_request": k not in INTERNAL_AREAS}
+        for k, v in AREA_LABELS.items()
+        # A Request type within content_request, not an area of its own.
+        if k != "content_assessment"
+    ]
+
+
+def _reported():
+    """The one "reported" rule, per plan item: an update row mirrors it, or
+    its status was moved from the web (My Day) after filing — the same two
+    signals `today_status` counts."""
+    mirrored = select(EntryItem.plan_item_id).where(EntryItem.plan_item_id.isnot(None))
+    moved = exists().where(
+        EntryItemStatusEvent.entry_item_id == EntryItem.id,
+        EntryItemStatusEvent.source == "web",
+        EntryItemStatusEvent.from_status.is_not(None),
+    )
+    return or_(EntryItem.id.in_(mirrored), moved)
+
+
+def _not_placeholder():
+    return Member.is_placeholder.is_(False)
+
 
 def _entry_where(s: Scope) -> list:
-    where = [DailyEntry.entry_date.between(s.frm, s.to)]
+    where = [] if s.frm is None else [DailyEntry.entry_date.between(s.frm, s.to)]
     if s.member_id:
         where.append(DailyEntry.member_id == s.member_id)
     return where
@@ -68,19 +114,13 @@ def _item_where(s: Scope) -> list:
     if s.pipeline:
         where.append(EntryItem.pipeline == s.pipeline)
 
-    assessments = sorted(ASSESSMENT_REQUEST_TYPES)
+    # An area is a pipeline: assessments are a Request type *inside* Content
+    # Requests, so `content_request` covers them. `content_assessment` is kept
+    # as a narrower sub-filter for old links.
     if s.area == "content_assessment":
         where += [
             EntryItem.pipeline == "content_request",
-            EntryItem.request_type.in_(assessments),
-        ]
-    elif s.area == "content_request":
-        where += [
-            EntryItem.pipeline == "content_request",
-            or_(
-                EntryItem.request_type.is_(None),
-                EntryItem.request_type.notin_(assessments),
-            ),
+            EntryItem.request_type.in_(sorted(ASSESSMENT_REQUEST_TYPES)),
         ]
     elif s.area:
         where.append(EntryItem.pipeline == s.area)
@@ -113,7 +153,20 @@ def _effort():
 
 
 def _status_cols() -> list:
-    return [func.count().filter(EntryItem.status == st).label(st) for st in STATUSES]
+    return [
+        *(func.count().filter(EntryItem.status == st).label(st) for st in STATUSES),
+        func.count().filter(EntryItem.status.in_(ACTIVE_STATUSES)).label("active"),
+    ]
+
+
+def _status_fields(r) -> dict:
+    """Per-status counts plus `active` (= not closed) and `not_started` (=
+    status `open`) — "open" on screen means `active`."""
+    return {
+        **{st: getattr(r, st) for st in STATUSES},
+        "active": r.active,
+        "not_started": r.open,
+    }
 
 
 def _days(frm: date, to: date) -> list[date]:
@@ -142,7 +195,7 @@ async def summary(db: AsyncSession, s: Scope) -> dict:
             select(
                 func.count().filter(DailyEntry.kind == "plan").label("plans"),
                 func.count().filter(DailyEntry.kind == "update").label("updates"),
-            ).where(*_entry_where(s))
+            ).where(*_entry_where(s), DailyEntry.source != "jira")
         )
     ).one()
 
@@ -155,7 +208,7 @@ async def summary(db: AsyncSession, s: Scope) -> dict:
         "effort_minutes": int(row.effort_minutes),
         "plans": entries.plans,
         "updates": entries.updates,
-        **{st: getattr(row, st) for st in STATUSES},
+        **_status_fields(row),
         "completion_rate": round(done / row.tasks, 4) if row.tasks else None,
     }
 
@@ -183,7 +236,7 @@ async def trend(db: AsyncSession, s: Scope) -> list[dict]:
                 func.count().filter(DailyEntry.kind == "plan").label("plans"),
                 func.count().filter(DailyEntry.kind == "update").label("updates"),
             )
-            .where(*_entry_where(s))
+            .where(*_entry_where(s), DailyEntry.source != "jira")
             .group_by(DailyEntry.entry_date)
         )
     }
@@ -216,6 +269,7 @@ async def by_member(db: AsyncSession, s: Scope) -> list[dict]:
             *_status_cols(),
         )
         .join(Member, Member.id == DailyEntry.member_id)
+        .where(_not_placeholder())
         .group_by(Member.id, Member.display_name)
         .order_by(func.count().desc())
     )
@@ -226,7 +280,7 @@ async def by_member(db: AsyncSession, s: Scope) -> list[dict]:
             "tasks": r.tasks,
             "volume": int(r.volume),
             "effort_minutes": int(r.effort_minutes),
-            **{st: getattr(r, st) for st in STATUSES},
+            **_status_fields(r),
             "completion_rate": round(r.closed / r.tasks, 4) if r.tasks else None,
         }
         for r in rows
@@ -234,18 +288,9 @@ async def by_member(db: AsyncSession, s: Scope) -> list[dict]:
 
 
 def _area_col():
-    """Assessment work is a Request *type* inside Content Requests, not its own
-    issue type, so the reporting areas don't line up 1:1 with pipelines."""
-    return case(
-        (
-            and_(
-                EntryItem.pipeline == "content_request",
-                EntryItem.request_type.in_(sorted(ASSESSMENT_REQUEST_TYPES)),
-            ),
-            "content_assessment",
-        ),
-        else_=EntryItem.pipeline,
-    ).label("area")
+    """One area per pipeline — the same keys `/api/meta/areas` serves and the
+    `area=` filter takes. Assessments stay inside Content Requests."""
+    return EntryItem.pipeline.label("area")
 
 
 async def by_area(db: AsyncSession, s: Scope) -> list[dict]:
@@ -275,7 +320,7 @@ async def by_area(db: AsyncSession, s: Scope) -> list[dict]:
             "effort_minutes": int(r.effort_minutes),
             "members": r.members,
             "customers": r.customers,
-            **{st: getattr(r, st) for st in STATUSES},
+            **_status_fields(r),
         }
         for r in rows
     ]
@@ -300,12 +345,15 @@ async def area_by_member(db: AsyncSession, s: Scope) -> list[dict]:
             area,
             Member.display_name.label("member"),
             DailyEntry.member_id.label("member_id"),
+            Member.is_placeholder.label("is_placeholder"),
             func.count().label("tasks"),
             _effort(),
             func.count().filter(EntryItem.status == "closed").label("closed"),
         )
         .join(Member, Member.id == DailyEntry.member_id)
-        .group_by(area, Member.display_name, DailyEntry.member_id)
+        .group_by(
+            area, Member.display_name, DailyEntry.member_id, Member.is_placeholder
+        )
         .order_by(area, func.coalesce(func.sum(EntryItem.effort_minutes), 0).desc())
     )
     grouped: dict[str, dict] = {}
@@ -329,6 +377,9 @@ async def area_by_member(db: AsyncSession, s: Scope) -> list[dict]:
                 "tasks": r.tasks,
                 "effort_minutes": int(r.effort_minutes),
                 "closed": r.closed,
+                # Jira's "Unassigned" bucket: real effort, not a person. Kept
+                # so the members still sum to the area total.
+                "is_placeholder": r.is_placeholder,
             }
         )
     # Share is computed after the totals are known, so it always sums to 1.
@@ -386,24 +437,9 @@ async def effort_breakdown(db: AsyncSession, s: Scope) -> dict:
         )
     ).one()
 
+    # Same area keys as by_area / `area=` (no folding of assessments into
+    # requests), so drilling into a row gives the row's own numbers.
     by_area_rows = await split(area)
-    # Assessment work is a Request type inside Content Requests, not a
-    # stream of its own — the per-person and overall "Stream" breakdown
-    # folds it back in rather than showing it as separate work. (The
-    # Requests screen wants the split kept, so this is local to this
-    # function, not to `_area_col`/`by_area` itself.)
-    assessment = next(
-        (r for r in by_area_rows if r["key"] == "content_assessment"), None
-    )
-    if assessment is not None:
-        by_area_rows = [r for r in by_area_rows if r["key"] != "content_assessment"]
-        request = next((r for r in by_area_rows if r["key"] == "content_request"), None)
-        if request is not None:
-            request["tasks"] += assessment["tasks"]
-            request["effort_minutes"] += assessment["effort_minutes"]
-        else:
-            assessment["key"] = "content_request"
-            by_area_rows.append(assessment)
     for row in by_area_rows:
         row["label"] = _label(row["key"])
 
@@ -639,7 +675,8 @@ async def by_question_type(db: AsyncSession, s: Scope) -> list[dict]:
 
 
 async def by_customer(db: AsyncSession, s: Scope, limit: int = 20) -> list[dict]:
-    """`customer` is free text on every item and the old app never aggregated it."""
+    """`customer` is free text on every item and the old app never aggregated it.
+    Ranked by effort, the measure the screens label it by."""
     rows = await db.execute(
         _from_tasks(
             s,
@@ -651,7 +688,10 @@ async def by_customer(db: AsyncSession, s: Scope, limit: int = 20) -> list[dict]
         )
         .where(func.trim(func.coalesce(EntryItem.customer, "")) != "")
         .group_by(func.trim(EntryItem.customer))
-        .order_by(func.count().desc())
+        .order_by(
+            func.coalesce(func.sum(EntryItem.effort_minutes), 0).desc(),
+            func.count().desc(),
+        )
         .limit(limit)
     )
     return [
@@ -664,6 +704,25 @@ async def by_customer(db: AsyncSession, s: Scope, limit: int = 20) -> list[dict]
         }
         for r in rows
     ]
+
+
+async def customers(db: AsyncSession, s: Scope, limit: int = 20) -> dict:
+    """`by_customer` plus the totals a capped list can't show on its own."""
+    named = func.trim(func.coalesce(EntryItem.customer, "")) != ""
+    totals = (
+        await db.execute(
+            _from_tasks(
+                s,
+                func.count(distinct(func.trim(EntryItem.customer))).label("n"),
+                _effort(),
+            ).where(named)
+        )
+    ).one()
+    return {
+        "items": await by_customer(db, s, limit),
+        "total_customers": totals.n,
+        "total_effort_minutes": int(totals.effort_minutes),
+    }
 
 
 # ── flow, timing, adherence ───────────────────────────────────────────────────
@@ -766,6 +825,7 @@ async def cycle_time(db: AsyncSession, s: Scope) -> dict:
             median.label("median"),
         )
         .join(Member, Member.id == DailyEntry.member_id)
+        .where(_not_placeholder())
         .group_by(Member.display_name)
         .order_by(median.desc())
     )
@@ -784,6 +844,9 @@ async def cycle_time(db: AsyncSession, s: Scope) -> dict:
         return round(float(v), 2) if v is not None else None
 
     return {
+        # `measured` of `total` finished tasks have a usable cycle time.
+        "measured": overall.n,
+        "total": eligible,
         "closed_tasks": overall.n,
         "measured_of_closed": eligible,
         "filed_retroactively": counts.retro,
@@ -814,13 +877,7 @@ async def plan_adherence(db: AsyncSession, s: Scope) -> list[dict]:
     adherence meaningless — Archita read `planned 229, reported 0, 0%` purely
     because 229 backfilled tickets were being scored as unreported plans.
     """
-    mirror = (
-        select(EntryItem.plan_item_id)
-        .where(EntryItem.plan_item_id.isnot(None))
-        .distinct()
-        .subquery()
-    )
-    reported = EntryItem.id.in_(select(mirror.c.plan_item_id))
+    reported = _reported()
     rows = await db.execute(
         select(
             Member.id.label("member_id"),
@@ -835,7 +892,12 @@ async def plan_adherence(db: AsyncSession, s: Scope) -> list[dict]:
         .select_from(EntryItem)
         .join(DailyEntry, DailyEntry.id == EntryItem.entry_id)
         .join(Member, Member.id == DailyEntry.member_id)
-        .where(*_entry_where(s), DailyEntry.kind == "plan", DailyEntry.source != "jira")
+        .where(
+            *_entry_where(s),
+            DailyEntry.kind == "plan",
+            DailyEntry.source != "jira",
+            _not_placeholder(),
+        )
         .group_by(Member.id, Member.display_name)
         .order_by(func.count().desc())
     )
@@ -942,7 +1004,7 @@ async def plan_daily_status(db: AsyncSession, s: Scope) -> list[dict]:
         d = r.changed_at.replace(tzinfo=UTC).astimezone(TZ).date()
         closed[r.member_id, d] = closed.get((r.member_id, d), 0) + 1
 
-    member_where = [Member.is_active.is_(True)]
+    member_where = [Member.is_active.is_(True), _not_placeholder()]
     if s.member_id:
         member_where.append(Member.id == s.member_id)
     members = await db.execute(
@@ -951,6 +1013,11 @@ async def plan_daily_status(db: AsyncSession, s: Scope) -> list[dict]:
         .order_by(Member.display_name)
     )
     days = _days(s.frm, s.to)
+    # Leave/holiday cells are neutral: nobody was expected to plan, so the
+    # board leaves them out of its x/N. (Leave history is pruned to today
+    # onward on each write, so past leave may already be gone.)
+    holiday = {d for d in days if await holidays_svc.holiday_name(db, d)}
+    leave = {d: await leaves_svc.member_ids_on_leave(db, d) for d in days}
     return [
         {
             "member_id": member_id,
@@ -960,6 +1027,8 @@ async def plan_daily_status(db: AsyncSession, s: Scope) -> list[dict]:
             "updated": (member_id, d) in updated,
             "created": created.get((member_id, d), 0),
             "closed": closed.get((member_id, d), 0),
+            "on_leave": member_id in leave[d],
+            "holiday": d in holiday,
         }
         for member_id, member in members
         for d in days
@@ -967,7 +1036,9 @@ async def plan_daily_status(db: AsyncSession, s: Scope) -> list[dict]:
 
 
 async def aging(db: AsyncSession, s: Scope, today: date) -> dict:
-    """Open work by age. Buckets match the plan: 0-2 / 3-7 / 8-14 / 15+."""
+    """Open work by age. Buckets match the plan: 0-2 / 3-7 / 8-14 / 15+.
+    Point-in-time: every open item now, whatever range is picked."""
+    s = replace(s, frm=None, to=None)
     age = today - DailyEntry.entry_date
     bucket = case(
         (age <= 2, "0-2"), (age <= 7, "3-7"), (age <= 14, "8-14"), else_="15+"
@@ -987,8 +1058,10 @@ async def aging(db: AsyncSession, s: Scope, today: date) -> dict:
 
 
 async def due_risk(db: AsyncSession, s: Scope, today: date) -> dict:
-    """`due_at` is captured on every task and then used for nothing."""
-    week_end = today + timedelta(days=7)
+    """Open items by due date, as of today — the period picker doesn't apply.
+    The week bucket is tomorrow..today+6, so it never overlaps "due today"."""
+    s = replace(s, frm=None, to=None)
+    tomorrow, week_end = today + timedelta(days=1), today + timedelta(days=6)
     row = (
         await db.execute(
             _from_tasks(
@@ -996,7 +1069,7 @@ async def due_risk(db: AsyncSession, s: Scope, today: date) -> dict:
                 func.count().filter(EntryItem.due_at < today).label("overdue"),
                 func.count().filter(EntryItem.due_at == today).label("due_today"),
                 func.count()
-                .filter(EntryItem.due_at.between(today, week_end))
+                .filter(EntryItem.due_at.between(tomorrow, week_end))
                 .label("due_week"),
                 func.count().filter(EntryItem.due_at.is_(None)).label("no_due_date"),
             ).where(EntryItem.status != "closed")
@@ -1012,20 +1085,31 @@ async def due_risk(db: AsyncSession, s: Scope, today: date) -> dict:
 
 async def throughput(db: AsyncSession, s: Scope) -> list[dict]:
     """Tasks actually closed per day, from the event log — not 'currently
-    closed', which can't tell you when the work happened."""
+    closed', which can't tell you when the work happened.
+
+    Bucketed by the IST day of the close. The range bounds the naive-UTC
+    `changed_at` directly (index-friendly); only the GROUP BY converts.
+    """
+    start, _ = day_bounds_utc(s.frm)
+    _, end = day_bounds_utc(s.to)
+    ist_day = cast(
+        func.timezone(str(TZ), func.timezone("UTC", EntryItemStatusEvent.changed_at)),
+        Date,
+    ).label("d")
     rows = await db.execute(
         select(
-            func.date(EntryItemStatusEvent.changed_at).label("d"),
+            ist_day,
             func.count(distinct(EntryItemStatusEvent.entry_item_id)).label("closed"),
         )
         .join(EntryItem, EntryItem.id == EntryItemStatusEvent.entry_item_id)
         .join(DailyEntry, DailyEntry.id == EntryItem.entry_id)
         .where(
-            *_entry_where(s),
+            *_item_where(replace(s, frm=None, to=None)),
             EntryItemStatusEvent.to_status == "closed",
-            or_(DailyEntry.kind == "plan", EntryItem.plan_item_id.is_(None)),
+            EntryItemStatusEvent.changed_at >= start,
+            EntryItemStatusEvent.changed_at < end,
         )
-        .group_by(func.date(EntryItemStatusEvent.changed_at))
+        .group_by(ist_day)
     )
     counts = {r.d: r.closed for r in rows}
     return [
@@ -1044,6 +1128,7 @@ async def workload(db: AsyncSession, s: Scope) -> list[dict]:
             _effort(),
         )
         .join(Member, Member.id == DailyEntry.member_id)
+        .where(_not_placeholder())
         .group_by(Member.display_name, DailyEntry.entry_date)
     )
     return [
@@ -1124,12 +1209,11 @@ async def data_quality(db: AsyncSession, s: Scope) -> dict:
     ).one()
 
     # Plans nobody ever reported against — the loudest quality signal here.
-    mirror = select(EntryItem.plan_item_id).where(EntryItem.plan_item_id.isnot(None))
     silent = await db.scalar(
         select(func.count(distinct(DailyEntry.id)))
         .select_from(DailyEntry)
         .join(EntryItem, EntryItem.entry_id == DailyEntry.id)
-        .where(*_entry_where(s), DailyEntry.kind == "plan", EntryItem.id.notin_(mirror))
+        .where(*_entry_where(s), DailyEntry.kind == "plan", ~_reported())
     )
     inactive_types = await db.scalar(
         _from_tasks(s, func.count())

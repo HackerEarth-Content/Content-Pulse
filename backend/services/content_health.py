@@ -31,6 +31,7 @@ from core.orm import (
     QuestionType,
     SyncCursor,
 )
+from core.sync_state import sync_run
 from integrations import redash
 from integrations.redash import PROBLEM_TYPES, RedashDisabled
 
@@ -228,6 +229,15 @@ def _match_qt(name: str, table: dict[str, int]) -> int | None:
 
 
 async def sync(from_date: date, till_date: date) -> dict:
+    """One run at a time (see core.sync_state); a second caller gets
+    `started: False` rather than racing the first into a unique violation."""
+    async with sync_run(CURSOR) as started:
+        if not started:
+            return {"started": False, "reason": "running"}
+        return {"started": True, **await _sync(from_date, till_date)}
+
+
+async def _sync(from_date: date, till_date: date) -> dict:
     """Each Redash query is slow (a live execution, not a cached read) — the
     fetch below runs all of them concurrently rather than accepting minutes
     times ~24 queries sequentially. What isn't accepted is a failure going

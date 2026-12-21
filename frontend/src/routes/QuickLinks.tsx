@@ -3,6 +3,7 @@ import { ApiError, api } from "../api";
 import { Async, Banner, SectionHeading } from "../components/ui";
 import { useApi } from "../hooks/useApi";
 import type { CurrentUser, QuickLink } from "../types";
+import { Icon } from "../components/Icon";
 
 const linkIcon = (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
@@ -135,8 +136,8 @@ function LinkCard({
         </div>
         {editable ? (
           <div className="link-card-actions">
-            <button className="btn-icon" title="Edit" onClick={onEdit}>✎</button>
-            <button className="btn-icon" title="Delete" disabled={deleting} onClick={remove}>✕</button>
+            <button className="btn-icon" title="Edit" aria-label="Edit link" onClick={onEdit}><Icon name="edit" /></button>
+            <button className="btn-icon" title="Delete" aria-label="Delete link" disabled={deleting} onClick={remove}><Icon name="trash" /></button>
           </div>
         ) : null}
       </div>
@@ -186,7 +187,7 @@ function LinkDialog({
     <dialog ref={ref} className="dialog" onClose={onClose} onCancel={onClose}>
       <div className="dialog-head">
         <span className="card-title">{editing ? "Edit link" : "Add link"}</span>
-        <button className="section-action" aria-label="Close" onClick={onClose}>✕</button>
+        <button className="section-action" aria-label="Close" onClick={onClose}><Icon name="close" /></button>
       </div>
 
       <label className="label">Name</label>

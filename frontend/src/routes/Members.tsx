@@ -55,7 +55,7 @@ export function Members({ range }: { range: Range }) {
                         <span className="pill pill-muted">{m.role}</span>
                       </td>
                       <td className={m.email ? "muted" : ""}>
-                        {m.email ?? <span className="pill pill-in_progress">not linked</span>}
+                        {m.email ?? <span className="pill pill-warn">not linked</span>}
                       </td>
                       <td className="num">{num(s?.tasks ?? 0)}</td>
                       <td className="num">{num(s?.volume ?? 0)}</td>

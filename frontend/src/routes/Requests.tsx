@@ -7,7 +7,6 @@ import { Async, Card, SectionHeading, StatTile } from "../components/ui";
 import { mins, num, pct } from "../format";
 import { useApi } from "../hooks/useApi";
 import type { Range } from "../hooks/usePeriod";
-import type { AreaByMember, AreaStat } from "../types";
 
 /** Content Tasks owns Overview, Work log and Analytics. This screen is the
  * request pipelines. `tce_subtask` is a Jira housekeeping type with no effort. */
@@ -26,48 +25,6 @@ const AREA_COLOURS = [
   "var(--accent-yellow)",
 ];
 
-/** Assessments are a Jira request *type* inside Content Requests, not a
- * different kind of work — shown as one area rather than two. */
-export function mergeAssessments(rows: AreaStat[]): AreaStat[] {
-  const request = rows.find((r) => r.area === "content_request");
-  const assessment = rows.find((r) => r.area === "content_assessment");
-  if (!assessment) return rows;
-  const merged = request
-    ? { ...request, tasks: request.tasks + assessment.tasks,
-        effort_minutes: request.effort_minutes + assessment.effort_minutes }
-    : { ...assessment, area: "content_request", label: "Content Requests" };
-  return [merged, ...rows.filter((r) => r.area !== "content_request" && r.area !== "content_assessment")];
-}
-
-/** Same merge as `mergeAssessments`, but for the per-member breakdown feeding
- * the "Who spent the time" split. */
-function mergeAssessmentStreams(streams: AreaByMember[]): AreaByMember[] {
-  const request = streams.find((s) => s.area === "content_request");
-  const assessment = streams.find((s) => s.area === "content_assessment");
-  if (!assessment) return streams;
-  if (!request) {
-    return [
-      { ...assessment, area: "content_request", label: "Content Requests" },
-      ...streams.filter((s) => s !== assessment),
-    ];
-  }
-  const members = new Map(request.members.map((m) => [m.member_id, { ...m }]));
-  for (const m of assessment.members) {
-    const existing = members.get(m.member_id);
-    members.set(m.member_id, existing
-      ? { ...existing, tasks: existing.tasks + m.tasks,
-          effort_minutes: existing.effort_minutes + m.effort_minutes,
-          closed: existing.closed + m.closed }
-      : { ...m });
-  }
-  const merged: AreaByMember = {
-    ...request,
-    tasks: request.tasks + assessment.tasks,
-    effort_minutes: request.effort_minutes + assessment.effort_minutes,
-    members: [...members.values()],
-  };
-  return [merged, ...streams.filter((s) => s !== request && s !== assessment)];
-}
 
 export function Requests({ range }: { range: Range }) {
   const p = { from: range.from, to: range.to };
@@ -76,7 +33,7 @@ export function Requests({ range }: { range: Range }) {
   const byMember = useApi(() => api.areaByMember(p), deps);
   const [area, setArea] = useState<string | null>(null);
 
-  const rows = mergeAssessments((areas.data ?? []).filter((a) => !EXCLUDED.has(a.area)));
+  const rows = (areas.data ?? []).filter((a) => !EXCLUDED.has(a.area));
   const current = area ?? rows[0]?.area ?? null;
 
   return (
@@ -161,7 +118,7 @@ export function Requests({ range }: { range: Range }) {
       <Async loading={byMember.loading} error={byMember.error} data={byMember.data}>
         {(streams) => (
           <StreamSplit
-            streams={mergeAssessmentStreams(streams.filter((s) => !EXCLUDED.has(s.area)))}
+            streams={streams.filter((s) => !EXCLUDED.has(s.area))}
           />
         )}
       </Async>
@@ -253,7 +210,7 @@ function Area({ area, range }: { area: string; range: Range }) {
                           hint: "Only Content Requests carry a customer in Jira." }}>
             {(list) => (
               <RankedBars
-                items={list.slice(0, 10).map((c) => ({
+                items={list.items.slice(0, 10).map((c) => ({
                   key: c.customer,
                   label: c.customer,
                   value: c.effort_minutes,

@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import HTTPException
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dates import today
@@ -23,12 +24,24 @@ def err(status_code: int, code: str, detail: str) -> HTTPException:
     return HTTPException(status_code, {"code": code, "detail": detail})
 
 
-async def _setting(db: AsyncSession) -> IntegrationSetting:
-    row = await db.get(IntegrationSetting, SETTING_KEY)
+async def _setting(db: AsyncSession, lock: bool = False) -> IntegrationSetting:
+    """The one JSONB row. Writers pass `lock` (SELECT ... FOR UPDATE, held to
+    their commit): two read-modify-writes at once used to drop one change."""
+    row = await db.get(
+        IntegrationSetting, SETTING_KEY, with_for_update=lock, populate_existing=lock
+    )
     if row is None:
-        row = IntegrationSetting(key=SETTING_KEY, value={})
-        db.add(row)
-        await db.commit()
+        await db.execute(
+            insert(IntegrationSetting)
+            .values(key=SETTING_KEY, value={})
+            .on_conflict_do_nothing(index_elements=["key"])
+        )
+        row = await db.get(
+            IntegrationSetting,
+            SETTING_KEY,
+            with_for_update=lock,
+            populate_existing=True,
+        )
     return row
 
 
@@ -45,7 +58,7 @@ async def list_holidays(db: AsyncSession) -> list[dict]:
 async def add_holiday(db: AsyncSession, on: date, name: str) -> None:
     if on < today():
         raise err(422, "past_date", "A holiday can only be marked from today onward.")
-    row = await _setting(db)
+    row = await _setting(db, lock=True)
     value = dict(row.value)
     value[on.isoformat()] = name
     row.value = value
@@ -53,7 +66,7 @@ async def add_holiday(db: AsyncSession, on: date, name: str) -> None:
 
 
 async def remove_holiday(db: AsyncSession, on: date) -> None:
-    row = await _setting(db)
+    row = await _setting(db, lock=True)
     value = dict(row.value)
     value.pop(on.isoformat(), None)
     row.value = value

@@ -3,6 +3,7 @@ state machine, and the audit trail behind it. Exercises `services/event_review`
 directly against the real DB (this suite's convention, see conftest.py);
 Redash itself is never called here since none of this logic reads it."""
 
+import asyncio
 import itertools
 
 import pytest
@@ -393,6 +394,7 @@ async def test_assignment_posts_to_review_channel(members, qr, monkeypatch):
             lead,
             AssignIn(setter_template_ids=[qr], member_id=members["lead"], level="l1"),
         )
+    await asyncio.gather(*svc._pending)  # pings run in the background
     assert len(sent) == 1
     assert sent[0][0] == members["reviewer"]
     assert "L1 review of 1 question from" in sent[0][1] and "ev-1" in sent[0][1]

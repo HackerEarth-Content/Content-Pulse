@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
+from schemas import UtcDatetime
 
 from core.orm import SKILL_CATEGORIES
 
@@ -37,7 +37,8 @@ class SkillPatch(BaseModel):
 
 class RatingIn(BaseModel):
     skill_id: int
-    level: int = Field(ge=1, le=5)
+    # 0 clears the rating (the client's "Clear" button).
+    level: int = Field(ge=0, le=5)
 
 
 class RatingsBulkIn(BaseModel):
@@ -47,7 +48,7 @@ class RatingsBulkIn(BaseModel):
 class RatingOut(BaseModel):
     skill_id: int
     level: int
-    rated_at: datetime
+    rated_at: UtcDatetime
 
 
 class WindowOut(BaseModel):

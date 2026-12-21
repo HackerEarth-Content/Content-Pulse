@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_session
 from core.dates import resolve_range
 from core.deps import ADMINS, Viewer, get_viewer, require_role
-from core.orm import DailyEntry, Member, PIPELINES, QuestionType, TaskType
+from core.orm import PIPELINES, DailyEntry, Member, QuestionType, TaskType
 from core.users import current_user
 from schemas.entries import (
     LookupIn,
@@ -36,7 +36,8 @@ async def list_members(
     q: str | None = None,
     db: AsyncSession = Depends(get_session),
 ):
-    where = []
+    # The Jira "Unassigned" placeholder is not a person — never on a roster.
+    where = [Member.is_placeholder.is_(False)]
     if role:
         where.append(Member.role == role)
     if is_active is not None:
@@ -158,7 +159,7 @@ async def member_profile(
         "by_pipeline": await an.by_pipeline(db, mine),
         "by_task_type": await an.by_task_type(db, mine),
         "by_question_type": await an.by_question_type(db, mine),
-        "by_customer": await an.by_customer(db, mine, limit=25),
+        "by_customer": await an.customers(db, mine, limit=25),
         # Where their minutes went, and how the work was rated — the two things
         # a per-person page was missing to be worth opening.
         "effort_breakdown": await an.effort_breakdown(db, mine),
@@ -188,6 +189,13 @@ CREATABLE_WORK_TYPES = ("Content Tasks", "Content Requests")
 @router.get("/meta/work-types")
 async def list_work_types():
     return [{"key": PIPELINES[name], "label": name} for name in CREATABLE_WORK_TYPES]
+
+
+@router.get("/meta/areas")
+async def list_areas():
+    """The one area taxonomy every page groups by — same keys `area=` filters
+    and `by-area` / `area-by-member` rows use."""
+    return an.areas()
 
 
 @router.get("/meta/lookups/{kind}", response_model=list[LookupOut])

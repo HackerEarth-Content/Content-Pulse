@@ -36,6 +36,11 @@ class MeOut(BaseModel):
     email: str
     name: str | None
     member: MemberOut | None
+    # What the user may actually do. Super-admins (env-listed) resolve to
+    # admin even with no member row; `member.role` alone locked them out of
+    # admin screens. `ae`/`content` both read as plain members.
+    effective_role: str
+    is_superadmin: bool
 
 
 @router.get("/users/me", response_model=MeOut)
@@ -44,11 +49,19 @@ async def me(
 ):
     """The SPA reads `member` to decide what's writable — a signed-in user with
     no linked member row gets read-only."""
+    is_superadmin = (user.email or "").lower() in settings.superadmins
+    role = member.role if member else None
     return MeOut(
         id=user.id,
         email=user.email,
         name=user.name,
         member=MemberOut.model_validate(member) if member else None,
+        effective_role="admin"
+        if is_superadmin or role == "admin"
+        else "manager"
+        if role == "manager"
+        else "member",
+        is_superadmin=is_superadmin,
     )
 
 

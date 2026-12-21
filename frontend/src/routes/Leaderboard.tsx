@@ -15,10 +15,6 @@ const COLUMNS: { key: string; label: string }[] = [
   { key: "technical_writing", label: "Technical Writing" },
 ];
 
-/** Assessments are a request type inside Content Requests, not a separate
- * stream — folded into the same column as the rest of Content Requests. */
-const AREA_KEY: Record<string, string> = { content_assessment: "content_request" };
-
 export function Leaderboard({ range }: { range: Range }) {
   const areas = useApi(() => api.areaByMember({ from: range.from, to: range.to }),
                        [range.from, range.to]);
@@ -42,8 +38,8 @@ export function Leaderboard({ range }: { range: Range }) {
             for (const m of area.members) {
               // Jira issues with no assignee land on a placeholder "Unassigned"
               // member — real effort, but not anyone's to rank on a leaderboard.
-              if (m.member === "Unassigned") continue;
-              const key = AREA_KEY[area.area] ?? area.area;
+              if (m.is_placeholder) continue;
+              const key = area.area;
               const entry = byMember.get(m.member_id) ?? { member: m.member, byArea: new Map() };
               const cell = entry.byArea.get(key) ?? { minutes: 0, tasks: 0 };
               entry.byArea.set(key, {

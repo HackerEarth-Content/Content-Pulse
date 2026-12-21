@@ -1,4 +1,5 @@
 import { shadeFor } from "../charts";
+import { num, pct } from "../format";
 
 export interface Ranked {
   key: string;
@@ -13,7 +14,7 @@ export interface Ranked {
  * been unreadable for anyone with deuteranopia. */
 export function RankedBars({
   items,
-  format = (n) => n.toLocaleString(),
+  format = (n) => num(n),
   showShare = true,
   onSelect,
   selected,
@@ -74,7 +75,7 @@ export function RankedBars({
           <div className="rank-value">{format(r.value)}</div>
           {showShare ? (
             <div className="rank-share">
-              {total ? `${Math.round((r.value / total) * 100)}%` : "—"}
+              {total ? pct(r.value / total) : "—"}
             </div>
           ) : null}
         </div>

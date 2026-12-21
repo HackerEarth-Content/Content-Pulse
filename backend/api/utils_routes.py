@@ -6,7 +6,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
@@ -26,7 +26,7 @@ from schemas.event_review import (
     ReassignL2In,
     SubmitIn,
 )
-from schemas.mcq_review import MCQReviewResult, McqReviewJobDetail, McqReviewJobSummary
+from schemas.mcq_review import McqReviewJobDetail, McqReviewJobSummary, MCQReviewResult
 from schemas.taxonomy import TaxonomyGroup, TaxonomyTagIn, TaxonomyTagOut
 from services import event_review as eqr_svc
 from services import event_review_import as eqr_import_svc
@@ -63,7 +63,25 @@ async def upload_mcq_reviewer(
     db: AsyncSession = Depends(get_session),
     user: User = Depends(current_user),
 ):
+    # Checked here too, not only by the parser: a 200 MB upload or a .pdf
+    # should be refused before it's stored and a job starts.
+    if not (file.filename or "").lower().endswith((".xlsx", ".xls")):
+        raise HTTPException(
+            422,
+            {
+                "code": "bad_file_type",
+                "detail": "Upload the .xlsx or .xls bulk template.",
+            },
+        )
     content = await file.read()
+    if len(content) > svc.MAX_FILE_BYTES:
+        raise HTTPException(
+            422,
+            {
+                "code": "file_too_large",
+                "detail": f"That file is over the {svc.MAX_FILE_BYTES // (1024 * 1024)} MB limit.",
+            },
+        )
     job = McqReviewJob(
         user_id=user.id,
         filename=file.filename or "upload",
@@ -139,10 +157,14 @@ async def download_mcq_reviewer_job(
 @router.get("/taxonomy", response_model=list[TaxonomyGroup])
 async def list_taxonomy(db: AsyncSession = Depends(get_session)):
     rows = await taxonomy_svc.list_taxonomy(db)
-    grouped: dict[str, list] = {}
+    # Case-insensitive, so rows saved before add_tag normalised casing still
+    # show as one category (under the first casing seen).
+    grouped: dict[str, tuple[str, list]] = {}
     for row in rows:
-        grouped.setdefault(row.category, []).append(row)
-    return [TaxonomyGroup(category=c, tags=tags) for c, tags in grouped.items()]
+        grouped.setdefault(row.category.strip().lower(), (row.category.strip(), []))[
+            1
+        ].append(row)
+    return [TaxonomyGroup(category=c, tags=tags) for c, tags in grouped.values()]
 
 
 @router.post(
@@ -196,7 +218,15 @@ async def submit_event_review(
             403,
             {
                 "code": "wrong_role",
-                "detail": "Bulk submit is limited to questions assigned to you, unless you're an admin.",
+                "detail": "Only the assigned reviewer or a lead can submit this review.",
+            },
+        )
+    except eqr_svc.StaleReview:
+        raise HTTPException(
+            409,
+            {
+                "code": "stale",
+                "detail": "Someone else updated this question since you opened it. Reload to see their changes.",
             },
         )
 
@@ -267,6 +297,14 @@ async def l2_submit_event_review(
             {
                 "code": "wrong_role",
                 "detail": "Only the assigned L2 reviewer can submit.",
+            },
+        )
+    except eqr_svc.StaleReview:
+        raise HTTPException(
+            409,
+            {
+                "code": "stale",
+                "detail": "Someone else updated this question since you opened it. Reload to see their changes.",
             },
         )
     except eqr_svc.NotSubmittable:
@@ -383,12 +421,25 @@ async def get_event_review_import(job_id: int, db: AsyncSession = Depends(get_se
 async def confirm_event_review_import(
     job_id: int, background: BackgroundTasks, db: AsyncSession = Depends(get_session)
 ):
-    job = await db.get(EventReviewImportJob, job_id)
+    # Claim it here, before responding: the client polls straight away and
+    # used to see "ready_for_review" again (stuck dialog), and a double click
+    # could start two imports.
+    claimed = await db.scalar(
+        update(EventReviewImportJob)
+        .where(
+            EventReviewImportJob.id == job_id,
+            EventReviewImportJob.status == "ready_for_review",
+        )
+        .values(status="importing")
+        .returning(EventReviewImportJob.id)
+    )
+    await db.commit()
+    job = await db.get(EventReviewImportJob, job_id, populate_existing=True)
     if job is None:
         raise HTTPException(
             404, {"code": "not_found", "detail": "Import job not found."}
         )
-    if job.status != "ready_for_review":
+    if claimed is None:
         raise HTTPException(
             409,
             {
