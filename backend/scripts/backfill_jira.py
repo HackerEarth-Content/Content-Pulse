@@ -53,7 +53,7 @@ FIELDS = (
     "customfield_10233,customfield_10225,customfield_10521,customfield_10240,"
     # [CHART] Time in Status and Resolution SLA. Jira computes both; the
     # alternative is replaying every changelog ourselves.
-    "customfield_10013,customfield_10530,labels"
+    "customfield_10013,customfield_10530,labels,creator"
 )
 # Stamped by integrations.jira on every issue it creates; see `label_for`.
 APP_LABEL_PREFIX = "cpulse-item-"
@@ -201,6 +201,10 @@ async def fetch(
         base_url=settings.JIRA_BASE_URL, headers=_auth(), timeout=90
     ) as c:
         names = await _status_names(c)
+        me = await c.get("/rest/api/3/myself")
+        if me.status_code >= 400:
+            raise RuntimeError(f"Jira /myself failed: HTTP {me.status_code}")
+        my_id = me.json().get("accountId")
         while True:
             params = {"jql": jql, "maxResults": 100, "fields": FIELDS}
             if token:
@@ -211,6 +215,12 @@ async def fetch(
                     f"Jira search failed: HTTP {r.status_code} {r.text[:200]}"
                 )
             body = r.json()
+            for issue in body.get("issues", []):
+                f = issue["fields"]
+                # Only our own creates may claim an item by label (see _app_item_id).
+                f["_ours"] = (
+                    bool(my_id) and (f.get("creator") or {}).get("accountId") == my_id
+                )
             out += body.get("issues", [])
             token = body.get("nextPageToken")
             if body.get("isLast") or not token:
@@ -371,7 +381,13 @@ def _apply(item, f: dict, status: str, jira_status: str, names: dict) -> None:
 
 
 def _app_item_id(f: dict) -> int | None:
-    """The app item an issue was created for, from its `cpulse-item-<id>` label."""
+    """The app item an issue was created for, from its `cpulse-item-<id>` label.
+
+    Ignored unless this app's account created the issue (`_ours`, set in
+    `fetch`): anyone can add a label, and attaching an outsider's issue would
+    give it a member's item."""
+    if not f.get("_ours"):
+        return None
     for label in f.get("labels") or []:
         if (
             label.startswith(APP_LABEL_PREFIX)

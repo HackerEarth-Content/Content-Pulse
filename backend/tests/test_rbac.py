@@ -228,6 +228,53 @@ async def test_member_deletes_own_ticket_but_not_someone_elses(as_ada, task_type
     assert (await c.delete(f"/api/entry-items/{item_id}")).status_code == 204
 
 
+async def _ticket(member_id, task_type, key):
+    async with Session() as db:
+        entry = DailyEntry(member_id=member_id, entry_date=DAY, kind="plan")
+        db.add(entry)
+        await db.flush()
+        item = EntryItem(
+            entry_id=entry.id,
+            task_type_id=task_type,
+            notes="t",
+            due_at=DAY,
+            jira_issue_key=key,
+        )
+        db.add(item)
+        await db.commit()
+        return item.id
+
+
+@pytest.fixture
+def cancelled(monkeypatch):
+    from integrations import jira
+
+    calls = []
+
+    async def fake_cancel(key):
+        calls.append(key)
+
+    monkeypatch.setattr(jira, "cancel_issue", fake_cancel)
+    return calls
+
+
+async def test_owners_delete_leaves_the_jira_issue(as_ada, task_type, cancelled):
+    """Cancelling a Jira issue is irreversible and outside the app: an owner's
+    delete removes the row but leaves the issue alone."""
+    c, ids = as_ada
+    item_id = await _ticket(ids["RBAC Ada"], task_type, "TCE-990")
+    assert (await c.delete(f"/api/entry-items/{item_id}")).status_code == 204
+    assert cancelled == []
+
+
+async def test_admins_delete_cancels_the_jira_issue(
+    client, two_members, task_type, cancelled
+):
+    item_id = await _ticket(two_members["RBAC Ada"], task_type, "TCE-991")
+    assert (await client.delete(f"/api/entry-items/{item_id}")).status_code == 204
+    assert cancelled == ["TCE-991"]
+
+
 async def test_superadmin_email_works_without_a_member_row(monkeypatch):
     """The bootstrap that stops a bad members table locking everyone out."""
     monkeypatch.setattr(settings, "SUPERADMIN_EMAILS", "boot@hackerearth.com")

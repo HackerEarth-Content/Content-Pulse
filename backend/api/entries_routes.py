@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_session
 from core.dates import resolve_range, today
-from core.deps import Viewer, get_viewer
+from core.deps import ADMINS, Viewer, get_viewer
 from core.orm import DailyEntry, EntryItem, EntryItemStatusEvent, User
 from core.users import current_user
 from integrations import jira
@@ -341,16 +341,18 @@ async def delete_item(
     db: AsyncSession = Depends(get_session),
     viewer: Viewer = Depends(get_viewer),
 ):
-    """Unlike deleting a whole entry, deleting one ticket also cancels its
-    linked Jira issue — this is the explicit 'get rid of this ticket' action.
-
-    Same permission as deleting the whole entry (the owner, or a lead): the
+    """Same permission as deleting the whole entry (the owner, or a lead): the
     two used to differ, so an owner could delete a plan with ten tickets but
-    not one ticket in it. Its update mirrors go with it (FK cascade)."""
+    not one ticket in it. Its update mirrors go with it (FK cascade).
+
+    Cancelling the linked Jira issue is irreversible and reaches outside the
+    app, so it stays admin-only; anyone else's delete leaves the issue alone,
+    as deleting a whole entry does."""
     item = await _owned(db, viewer, item_id)
     # A mirror shares its plan row's key; cancelling would close the plan's
     # ticket out from under it.
-    key = item.jira_issue_key if item.plan_item_id is None else None
+    cancel = viewer.role in ADMINS and item.plan_item_id is None
+    key = item.jira_issue_key if cancel else None
     await db.delete(item)
     await db.commit()
     if key:

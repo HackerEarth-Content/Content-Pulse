@@ -421,15 +421,22 @@ def label_for(item_id: int) -> str:
     return f"cpulse-item-{item_id}"
 
 
-async def _find_labelled(item_id: int) -> str | None:
-    """The key of an issue already created for this item, if any."""
+async def _find_labelled(item_id: int, project_key: str) -> str | None:
+    """The key of an issue already created for this item, if any.
+
+    Only issues this app's own account created in our project count: anyone
+    can put a label on an issue, and adopting an outsider's issue would tie
+    a member's ticket (and its later status changes) to it."""
     async with _client() as c:
         r = await _send(
             c,
             "GET",
             "/rest/api/3/search/jql",
             params={
-                "jql": f'labels = "{label_for(item_id)}"',
+                "jql": (
+                    f'project = "{project_key}" AND creator = currentUser() '
+                    f'AND labels = "{label_for(item_id)}"'
+                ),
                 "fields": "key",
                 "maxResults": 1,
             },
@@ -674,9 +681,9 @@ async def push_item(item_id: int) -> None:
         item = await db.get(EntryItem, item_id)
         entry = await db.get(DailyEntry, item.entry_id)
         try:
-            await config(db)
+            cfg = await config(db)
             _writes_allowed()
-            adopted = await _find_labelled(item_id)
+            adopted = await _find_labelled(item_id, cfg["project_key"])
             if adopted:
                 key, url, link_warning = (
                     adopted,

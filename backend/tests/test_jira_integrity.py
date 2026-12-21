@@ -150,7 +150,9 @@ async def test_lost_create_response_is_adopted_not_recreated(
             created.append("TCE-902")
             return httpx.Response(502, text="bad gateway")
         if request.url.path == "/rest/api/3/search/jql":
-            assert request.url.params["jql"] == f'labels = "cpulse-item-{item_id}"'
+            jql = request.url.params["jql"]
+            assert "creator = currentUser()" in jql and "project = " in jql
+            assert f'labels = "cpulse-item-{item_id}"' in jql
             return httpx.Response(200, json={"issues": [{"key": k} for k in created]})
         return httpx.Response(200, json={})
 
@@ -256,6 +258,7 @@ def _issue(key, **fields):
         "customfield_10526": 120,
         "customfield_10225": None,
         "labels": [],
+        "_ours": True,
     }
     return {"key": key, "fields": base | fields}
 
@@ -321,6 +324,18 @@ async def test_labelled_issue_attaches_to_its_item(member, task_type, history):
             select(func.count()).where(EntryItem.jira_issue_key == "TCE-911")
         )
     assert rows == 1, "no second row for the same ticket"
+
+
+async def test_outsiders_label_does_not_attach(member, task_type, history):
+    """Anyone can label an issue; only one this app created may claim an item."""
+    item_id = await _item(member, task_type, jira_wanted=True, jira_state="failed")
+    history.append(_issue("TCE-913", labels=[f"cpulse-item-{item_id}"], _ours=False))
+    stats = await bf.run(
+        bf.DEFAULT_FROM, dry_run=False, create_missing=True, refresh=True
+    )
+    item = await _get(item_id)
+    assert not stats.get("attached")
+    assert item.jira_issue_key is None
 
 
 async def test_import_dates_by_the_team_day_and_parks_unassigned(history):
