@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
+from fastapi import BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -35,6 +36,13 @@ def mark_pending(entry: DailyEntry) -> list[EntryItem]:
     Items nobody asked to ticket keep `jira_state='none'` and are never queued —
     that flag is the whole opt-in.
 
+    Of the items that already have a key, only update mirrors (`plan_item_id`
+    set) are pushed: they carry the status this update reports. A plan row
+    with a key was put there by the Jira sync (a plan filed onto a day that
+    already held synced tickets), and filing a plan must not transition and
+    comment on every one of those tickets. Those are marked `pending` too, so
+    the form's poll shows the move as in flight rather than already synced.
+
     Deliberately does not commit. It used to, and the caller committed again a
     moment later; the second commit on an already-finished transaction killed
     the pooled connection and every plan POST failed at teardown. One writer,
@@ -43,9 +51,11 @@ def mark_pending(entry: DailyEntry) -> list[EntryItem]:
     pushable = []
     for item in entry.items:
         if item.jira_issue_key:
-            pushable.append(item)
+            if item.plan_item_id is not None:
+                item.jira_state, item.jira_op = "pending", "transition"
+                pushable.append(item)
         elif item.jira_wanted:
-            item.jira_state = "pending"
+            item.jira_state, item.jira_op = "pending", "create"
             pushable.append(item)
     return pushable
 
@@ -64,6 +74,34 @@ async def reload_stamps(db: AsyncSession, entry: DailyEntry) -> None:
     already-loaded `items` collection intact.
     """
     await db.refresh(entry, attribute_names=["updated_at", "posted_at"])
+
+
+async def dispatch(db: AsyncSession, background: BackgroundTasks, entry) -> None:
+    """Commit a just-filed entry and queue its integration work for after the
+    response. A slow or broken Jira must never make saving a plan slow or look
+    broken.
+
+    Two things stop a push: the entry is scheduled for later, or nobody asked
+    for a ticket on that item (`mark_pending`). The scheduled path (`publish`)
+    goes through the same `mark_pending`, so the two can't disagree.
+    """
+    if is_held(entry):
+        await db.commit()
+        await reload_stamps(db, entry)
+        return
+
+    pushable = mark_pending(entry)
+    entry.posted_at = ist_now()
+    await db.commit()
+    await reload_stamps(db, entry)
+
+    for item in pushable:
+        if item.jira_issue_key:
+            background.add_task(jira.push_status, item.id, item.status, item.notes)
+        else:
+            background.add_task(jira.push_item, item.id)
+    if entry.entry_date == today():
+        background.add_task(slack.post_entry, entry.id)
 
 
 async def publish(db: AsyncSession, entry: DailyEntry) -> int:

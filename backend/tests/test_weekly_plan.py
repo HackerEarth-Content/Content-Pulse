@@ -294,3 +294,126 @@ async def test_override_self_expires_past_the_day_it_was_opened(
         json={"week_start": MONDAY.isoformat(), "action": "late add"},
     )
     assert r.status_code == 422
+
+
+# ── D18 / F2 ─────────────────────────────────────────────────────────────────
+
+
+async def test_adding_to_another_week_is_refused(client, member, as_monday):
+    r = await client.post(
+        "/api/weekly-plan/items",
+        json={"week_start": "2026-08-10", "action": "last week"},
+    )
+    assert r.status_code == 422 and r.json()["detail"]["code"] == "bad_week"
+    r = await client.post(
+        "/api/weekly-plan/items",
+        json={"week_start": TUESDAY.isoformat(), "action": "not a monday"},
+    )
+    assert r.status_code == 422
+
+
+async def test_window_is_computed_server_side(client, monkeypatch):
+    for day, add, review in (
+        (MONDAY, True, False),
+        (TUESDAY, False, False),
+        (FRIDAY, True, True),
+    ):
+        monkeypatch.setattr(svc, "today", lambda d=day: d)
+        monkeypatch.setattr(svc, "now", lambda d=day: datetime.combine(d, time(10)))
+        await client.delete("/api/weekly-plan/override")
+        w = (await client.get("/api/weekly-plan/window")).json()
+        assert w == {
+            "week_start": MONDAY.isoformat(),
+            "can_add": add,
+            "can_review": review,
+        }
+
+
+async def test_window_respects_override(client, member, as_tuesday):
+    await client.post("/api/weekly-plan/override", json={"phase": "friday"})
+    w = (await client.get("/api/weekly-plan/window")).json()
+    assert w["can_add"] is True and w["can_review"] is True
+    await client.delete("/api/weekly-plan/override")
+
+
+async def test_action_can_be_edited_inside_the_window(client, member, monkeypatch):
+    monkeypatch.setattr(svc, "today", lambda: MONDAY)
+    monkeypatch.setattr(svc, "now", lambda: datetime.combine(MONDAY, time(10)))
+    created = (
+        await client.post(
+            "/api/weekly-plan/items",
+            json={"week_start": MONDAY.isoformat(), "action": "draft"},
+        )
+    ).json()
+    r = await client.patch(
+        f"/api/weekly-plan/items/{created['id']}", json={"action": "  final  "}
+    )
+    assert r.status_code == 200 and r.json()["action"] == "final"
+
+    monkeypatch.setattr(svc, "today", lambda: TUESDAY)
+    monkeypatch.setattr(svc, "now", lambda: datetime.combine(TUESDAY, time(10)))
+    await client.delete("/api/weekly-plan/override")
+    r = await client.patch(
+        f"/api/weekly-plan/items/{created['id']}", json={"action": "late"}
+    )
+    assert r.status_code == 422 and r.json()["detail"]["code"] == "window_closed"
+
+
+async def test_owner_deletes_inside_window_lead_any_time(
+    as_ada,  # noqa: F811
+    two_members,  # noqa: F811
+    monkeypatch,
+):
+    c, ids = as_ada
+    monkeypatch.setattr(svc, "today", lambda: MONDAY)
+    monkeypatch.setattr(svc, "now", lambda: datetime.combine(MONDAY, time(10)))
+    created = (
+        await c.post(
+            "/api/weekly-plan/items",
+            json={"week_start": MONDAY.isoformat(), "action": "mine"},
+        )
+    ).json()
+    async with Session() as db:
+        other = WeeklyPlanItem(
+            member_id=ids["RBAC Grace"], week_start=MONDAY, action="grace's"
+        )
+        db.add(other)
+        await db.commit()
+        other_id = other.id
+
+    assert (await c.delete(f"/api/weekly-plan/items/{other_id}")).status_code == 404
+    assert (
+        await c.delete(f"/api/weekly-plan/items/{created['id']}")
+    ).status_code == 204
+    async with Session() as db:
+        assert await db.get(WeeklyPlanItem, created["id"]) is None
+
+
+async def test_lead_deletes_outside_the_window(client, two_members, as_tuesday):  # noqa: F811
+    async with Session() as db:
+        item = WeeklyPlanItem(
+            member_id=two_members["RBAC Ada"], week_start=MONDAY, action="x"
+        )
+        db.add(item)
+        await db.commit()
+        item_id = item.id
+    assert (await client.delete(f"/api/weekly-plan/items/{item_id}")).status_code == 204
+
+
+async def test_admin_moves_status_on_anyones_past_week(client, two_members, as_tuesday):  # noqa: F811
+    async with Session() as db:
+        item = WeeklyPlanItem(
+            member_id=two_members["RBAC Ada"], week_start=date(2026, 8, 3), action="old"
+        )
+        db.add(item)
+        await db.commit()
+        item_id = item.id
+    r = await client.patch(
+        f"/api/weekly-plan/items/{item_id}", json={"status": "completed"}
+    )
+    assert r.status_code == 200 and r.json()["status"] == "completed"
+    # Rewording someone else's item stays owner-only, even for an admin.
+    r = await client.patch(
+        f"/api/weekly-plan/items/{item_id}", json={"action": "changed"}
+    )
+    assert r.status_code == 404

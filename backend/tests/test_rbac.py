@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from core.config import settings
 from core.database import Session
 from core.deps import Viewer
-from core.orm import DailyEntry, Member, User
+from core.orm import DailyEntry, EntryItem, Member, User
 from core.users import current_user
 from main import app
 
@@ -198,9 +198,9 @@ async def test_admin_routes_refuse_ordinary_members(as_ada):
     ).status_code == 403
 
 
-async def test_ordinary_member_cannot_delete_even_their_own_ticket(as_ada, task_type):
-    """Deleting a ticket cancels its Jira issue too — irreversible enough
-    that it's admin-only, not just gated on owning the row."""
+async def test_member_deletes_own_ticket_but_not_someone_elses(as_ada, task_type):
+    """Same rule as deleting a whole entry: the owner or a lead. They used to
+    differ, so an owner could delete a plan of ten tickets but not one."""
     c, ids = as_ada
     r = await c.post(
         "/api/entries/plans",
@@ -208,12 +208,24 @@ async def test_ordinary_member_cannot_delete_even_their_own_ticket(as_ada, task_
             "member_id": ids["RBAC Ada"],
             "entry_date": DAY,
             "items": [
-                {"task_type_id": task_type, "notes": "mine to delete?", "due_at": DAY}
+                {"task_type_id": task_type, "notes": "mine to delete", "due_at": DAY}
             ],
         },
     )
     item_id = r.json()["items"][0]["id"]
-    assert (await c.delete(f"/api/entry-items/{item_id}")).status_code == 403
+    async with Session() as db:
+        grace = DailyEntry(member_id=ids["RBAC Grace"], entry_date=DAY, kind="plan")
+        db.add(grace)
+        await db.flush()
+        theirs = EntryItem(
+            entry_id=grace.id, task_type_id=task_type, notes="not yours", due_at=DAY
+        )
+        db.add(theirs)
+        await db.commit()
+        theirs_id = theirs.id
+
+    assert (await c.delete(f"/api/entry-items/{theirs_id}")).status_code == 404
+    assert (await c.delete(f"/api/entry-items/{item_id}")).status_code == 204
 
 
 async def test_superadmin_email_works_without_a_member_row(monkeypatch):
@@ -241,3 +253,47 @@ async def test_superadmin_email_works_without_a_member_row(monkeypatch):
         )
         assert r.status_code in (201, 409), "super-admin must get through anyway"
     app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/api/integrations/slack/digest", {"kind": "plan"}),
+        ("/api/integrations/email/plan-reminder", None),
+        ("/api/integrations/jira/retry-pending", None),
+        ("/api/content-requests/sync", None),
+        ("/api/integrations/jira/sync", None),
+    ],
+)
+async def test_members_cannot_trigger_team_wide_integrations(as_ada, path, body):
+    """Posting to Slack, emailing the team, retrying every failed Jira write
+    and starting syncs are admin/lead actions, not anyone's."""
+    c, _ = as_ada
+    r = await c.post(path, json=body) if body else await c.post(path)
+    assert r.status_code == 403
+
+
+async def test_member_cannot_read_another_members_jira_state(as_ada, task_type):
+    c, ids = as_ada
+    async with Session() as db:
+        entry = DailyEntry(member_id=ids["RBAC Grace"], entry_date=DAY, kind="plan")
+        db.add(entry)
+        await db.flush()
+        db.add(
+            EntryItem(
+                entry_id=entry.id,
+                task_type_id=task_type,
+                notes="x",
+                due_at=DAY,
+                jira_error="secret error",
+            )
+        )
+        await db.commit()
+        grace_entry = entry.id
+    assert (await c.get(f"/api/entries/{grace_entry}/jira-state")).status_code == 404
+
+
+def test_digest_is_a_dry_run_unless_asked():
+    from api.integrations_routes import DigestIn
+
+    assert DigestIn(kind="plan").dry_run is True

@@ -304,8 +304,14 @@ async def test_pipeline_end_to_end_with_fake_llms(monkeypatch):
     monkeypatch.setitem(svc._PROVIDERS, "anthropic", fake)
     monkeypatch.setattr(svc, "_embed", no_embeddings)
 
-    result = await review_mcqs(rows, "", {"python"})
+    progress = []
+
+    async def on_progress(n):
+        progress.append(n)
+
+    result = await review_mcqs(rows, "", {"python"}, on_progress=on_progress)
     by_row = {qr.row_number: qr for qr in result.question_reviews}
+    assert sum(progress) == len(rows)  # every row reported reviewed exactly once
 
     assert by_row[2].verdict == "fail" and "factual_accuracy" in by_row[2].checks
     assert by_row[3].verdict == "pass_with_suggestions"  # spelling alone doesn't fail

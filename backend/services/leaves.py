@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import HTTPException
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dates import today
@@ -23,12 +24,24 @@ def err(status_code: int, code: str, detail: str) -> HTTPException:
     return HTTPException(status_code, {"code": code, "detail": detail})
 
 
-async def _setting(db: AsyncSession) -> IntegrationSetting:
-    row = await db.get(IntegrationSetting, SETTING_KEY)
+async def _setting(db: AsyncSession, lock: bool = False) -> IntegrationSetting:
+    """The one JSONB row. Writers pass `lock` (SELECT ... FOR UPDATE, held to
+    their commit): two read-modify-writes at once used to drop one change."""
+    row = await db.get(
+        IntegrationSetting, SETTING_KEY, with_for_update=lock, populate_existing=lock
+    )
     if row is None:
-        row = IntegrationSetting(key=SETTING_KEY, value={})
-        db.add(row)
-        await db.commit()
+        await db.execute(
+            insert(IntegrationSetting)
+            .values(key=SETTING_KEY, value={})
+            .on_conflict_do_nothing(index_elements=["key"])
+        )
+        row = await db.get(
+            IntegrationSetting,
+            SETTING_KEY,
+            with_for_update=lock,
+            populate_existing=True,
+        )
     return row
 
 
@@ -51,7 +64,7 @@ async def add_leave_dates(
     if any(d.weekday() >= 5 for d in dates):
         raise err(422, "weekend", "No need to mark leave on a Saturday or Sunday.")
 
-    row = await _setting(db)
+    row = await _setting(db, lock=True)
     value = dict(row.value)
     existing = set(value.get(str(member_id), []))
     existing |= {d.isoformat() for d in dates}
@@ -62,7 +75,7 @@ async def add_leave_dates(
 
 
 async def remove_leave_date(db: AsyncSession, member_id: int, on: date) -> list[str]:
-    row = await _setting(db)
+    row = await _setting(db, lock=True)
     value = dict(row.value)
     remaining = [d for d in value.get(str(member_id), []) if d != on.isoformat()]
     value[str(member_id)] = _future_only(remaining)

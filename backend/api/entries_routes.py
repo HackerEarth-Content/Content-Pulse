@@ -1,16 +1,16 @@
 from datetime import date
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_session
 from core.dates import resolve_range, today
-from core.dates import now as ist_now
-from core.deps import ADMINS, Viewer, get_viewer, require_role
+from core.deps import Viewer, get_viewer
 from core.orm import DailyEntry, EntryItem, EntryItemStatusEvent, User
 from core.users import current_user
-from integrations import jira, slack
+from integrations import jira
 from schemas.entries import (
     EntryOut,
     ItemOut,
@@ -27,8 +27,6 @@ from services import publish
 router = APIRouter(
     prefix="/api", tags=["entries"], dependencies=[Depends(current_user)]
 )
-
-admin_only = Depends(require_role(*ADMINS))
 
 
 @router.get("/entries", response_model=Page[EntryOut])
@@ -154,79 +152,117 @@ async def get_entry(
 async def create_plan(
     data: PlanIn,
     background: BackgroundTasks,
+    response: Response,
     db: AsyncSession = Depends(get_session),
     user: User = Depends(current_user),
     viewer: Viewer = Depends(get_viewer),
 ):
     data.member_id = viewer.writer_id(data.member_id)
-    entry = await svc.create_plan(db, data, user.id)
-    await _dispatch(db, background, entry)
-    return EntryOut.of(entry)
+    return await _create(svc.create_plan, data, background, response, db, user, viewer)
 
 
 @router.post("/entries/updates", response_model=EntryOut, status_code=201)
 async def create_update(
     data: UpdateIn,
     background: BackgroundTasks,
+    response: Response,
     db: AsyncSession = Depends(get_session),
     user: User = Depends(current_user),
     viewer: Viewer = Depends(get_viewer),
 ):
     data.member_id = viewer.writer_id(data.member_id)
-    entry = await svc.create_update(db, data, user.id)
-    await _dispatch(db, background, entry)
+    return await _create(
+        svc.create_update, data, background, response, db, user, viewer
+    )
+
+
+async def _create(create, data, background, response, db, user, viewer) -> EntryOut:
+    """A client retrying a POST whose response it never saw sends the same
+    `idempotency_key` and gets the entry it already made (200), instead of a
+    second update or a 409 on its own plan."""
+    key = data.idempotency_key
+    if key and (prior := await _replay(db, key, viewer)):
+        response.status_code = 200
+        return prior
+    try:
+        entry = await create(db, data, user.id)
+        await publish.dispatch(db, background, entry)
+    except IntegrityError:
+        # Two copies of the same request raced past the lookup above.
+        await db.rollback()
+        if key and (prior := await _replay(db, key, viewer)):
+            response.status_code = 200
+            return prior
+        raise
     return EntryOut.of(entry)
 
 
-async def _dispatch(db: AsyncSession, background: BackgroundTasks, entry) -> None:
-    """Queue the integration work for after the response. A slow or broken Jira
-    must never make saving a plan slow or look broken.
-
-    Two things stop a push: the entry is scheduled for later, or nobody asked
-    for a ticket on that item. Both are checked in `services.publish` so the
-    scheduled path can't disagree with this one.
-    """
-    if publish.is_held(entry):
-        await db.commit()
-        await publish.reload_stamps(db, entry)
-        return
-
-    pushable = publish.mark_pending(entry)
-    entry.posted_at = ist_now()
-    await db.commit()
-    await publish.reload_stamps(db, entry)
-
-    for item in pushable:
-        if item.jira_issue_key:
-            background.add_task(jira.push_status, item.id, item.status, item.notes)
-        else:
-            background.add_task(jira.push_item, item.id)
-    if entry.entry_date == today():
-        background.add_task(slack.post_entry, entry.id)
+async def _replay(db: AsyncSession, key: str, viewer: Viewer) -> EntryOut | None:
+    entry = await svc.by_idempotency_key(db, key)
+    if entry is None:
+        return None
+    if not viewer.may_write_for(entry.member_id):
+        raise svc.err(
+            409, "idempotency_key_reused", "That key belongs to another entry."
+        )
+    return EntryOut.of(entry)
 
 
 @router.get("/entries/{entry_id}/jira-state")
-async def jira_state(entry_id: int, db: AsyncSession = Depends(get_session)):
-    """Polled by the form until nothing is `pending`."""
+async def jira_state(
+    entry_id: int,
+    db: AsyncSession = Depends(get_session),
+    viewer: Viewer = Depends(get_viewer),
+):
+    """Polled by the form until nothing is in flight (`pending`/`creating`)."""
+    entry = await db.get(DailyEntry, entry_id)
+    if entry is None or not viewer.may_write_for(entry.member_id):
+        raise svc.err(404, "not_found", "No such entry.")
     rows = await db.scalars(select(EntryItem).where(EntryItem.entry_id == entry_id))
     items = [
         {
             "id": i.id,
             "jira_state": i.jira_state,
+            "jira_op": i.jira_op,
             "jira_issue_key": i.jira_issue_key,
             "jira_issue_url": i.jira_issue_url,
             "jira_error": i.jira_error,
         }
         for i in rows
     ]
-    return {"items": items, "pending": any(i["jira_state"] == "pending" for i in items)}
+    return {
+        "items": items,
+        "pending": any(i["jira_state"] in ("pending", "creating") for i in items),
+    }
 
 
 @router.post("/entry-items/{item_id}/jira")
-async def retry_jira(item_id: int, background: BackgroundTasks):
-    """Retry one failed Jira write, without touching its siblings."""
-    background.add_task(jira.push_item, item_id)
-    return {"queued": True}
+async def retry_jira(
+    item_id: int,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_session),
+    viewer: Viewer = Depends(get_viewer),
+):
+    """Retry one item's outstanding Jira write (create, move, field sync or
+    parent link — whichever failed), without touching its siblings."""
+    item = await _owned(db, viewer, item_id)
+    if not item.jira_issue_key and not item.jira_wanted:
+        raise svc.err(
+            409, "jira_not_wanted", "This task wasn't set to create a Jira ticket."
+        )
+    if item.jira_state == "creating":
+        return {"queued": False, "reason": "in_flight"}
+    if item.jira_state == "ok" and item.jira_op is None:
+        return {"queued": False, "reason": "nothing_to_retry"}
+    op = item.jira_op or ("transition" if item.jira_issue_key else "create")
+    if op != "link":  # a missing link leaves the ticket itself `ok`
+        item.jira_state = "pending"
+    item.jira_op = op
+    await db.commit()
+    background.add_task(
+        jira.retry, item.id, item.jira_issue_key, item.status, item.jira_op
+    )
+    return {"queued": True, "jira_state": item.jira_state}
 
 
 @router.patch("/entry-items/{item_id}", response_model=ItemOut)
@@ -251,15 +287,25 @@ async def patch_item(
         effort_minutes=patch.effort_minutes,
         task_type_id=patch.task_type_id,
     )
-    if patch.status and item.jira_issue_key:
+    status_push = bool(patch.status and item.jira_issue_key)
+    fields_push = bool(
+        (patch.task_type_id is not None or patch.notes is not None)
+        and item.jira_issue_key
+    )
+    if status_push or fields_push:
+        # Marked before queueing so the response (and the form's poll) shows
+        # the write as in flight, and a failure flips it visibly to `failed`.
+        item.jira_state = "pending"
+        item.jira_op = "transition" if status_push else "fields"
+        await db.commit()
+        item = await db.scalar(select(EntryItem).where(EntryItem.id == item_id))
+    if status_push:
         # Task type rides along on this same transition call now (see
         # integrations.jira.transition) — a separate push_fields call used to
         # run after it and could lose a race against Jira's own
         # transition-time field defaults.
         background.add_task(jira.push_status, item.id, item.status, patch.comment)
-    if (
-        patch.task_type_id is not None or patch.notes is not None
-    ) and item.jira_issue_key:
+    if fields_push:
         background.add_task(jira.push_fields, item.id)
     return ItemOut.of(item)
 
@@ -288,18 +334,23 @@ async def _owned(db: AsyncSession, viewer: Viewer, item_id: int) -> EntryItem:
     return item
 
 
-@router.delete("/entry-items/{item_id}", status_code=204, dependencies=[admin_only])
+@router.delete("/entry-items/{item_id}", status_code=204)
 async def delete_item(
-    item_id: int, background: BackgroundTasks, db: AsyncSession = Depends(get_session)
+    item_id: int,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_session),
+    viewer: Viewer = Depends(get_viewer),
 ):
     """Unlike deleting a whole entry, deleting one ticket also cancels its
     linked Jira issue — this is the explicit 'get rid of this ticket' action.
-    Destructive and irreversible enough that even the ticket's own owner
-    can't do it — only an admin."""
-    item = await db.get(EntryItem, item_id)
-    if item is None:
-        raise svc.err(404, "not_found", "No such item.")
-    key = item.jira_issue_key
+
+    Same permission as deleting the whole entry (the owner, or a lead): the
+    two used to differ, so an owner could delete a plan with ten tickets but
+    not one ticket in it. Its update mirrors go with it (FK cascade)."""
+    item = await _owned(db, viewer, item_id)
+    # A mirror shares its plan row's key; cancelling would close the plan's
+    # ticket out from under it.
+    key = item.jira_issue_key if item.plan_item_id is None else None
     await db.delete(item)
     await db.commit()
     if key:
@@ -312,8 +363,10 @@ async def delete_entry(
     db: AsyncSession = Depends(get_session),
     viewer: Viewer = Depends(get_viewer),
 ):
-    """Items cascade. Any Jira issues stay — deleting a log row shouldn't
-    silently delete someone's ticket."""
+    """Items cascade, and so do the update rows mirroring a deleted plan's
+    items (otherwise analytics would count them as real tasks). Any Jira
+    issues stay — deleting a log row shouldn't silently delete someone's
+    ticket."""
     entry = await db.get(DailyEntry, entry_id)
     if entry is None or not viewer.may_write_for(entry.member_id):
         raise svc.err(404, "not_found", "No such entry.")

@@ -65,13 +65,17 @@ def test_mark_pending_queues_only_what_was_asked_for():
     """The opt-in decision itself, with no integration in the way."""
     wanted = EntryItem(jira_wanted=True, jira_state="none")
     unwanted = EntryItem(jira_wanted=False, jira_state="none")
-    existing = EntryItem(jira_wanted=False, jira_state="ok", jira_issue_key="TCE-1")
-    entry = DailyEntry(items=[wanted, unwanted, existing])
+    synced = EntryItem(jira_wanted=False, jira_state="ok", jira_issue_key="TCE-1")
+    mirror = EntryItem(
+        jira_wanted=False, jira_state="ok", jira_issue_key="TCE-2", plan_item_id=1
+    )
+    entry = DailyEntry(items=[wanted, unwanted, synced, mirror])
 
-    assert publish.mark_pending(entry) == [wanted, existing]
+    assert publish.mark_pending(entry) == [wanted, mirror]
     assert wanted.jira_state == "pending"
     assert unwanted.jira_state == "none"
-    assert existing.jira_state == "ok", "already has a ticket; only its status moves"
+    assert synced.jira_state == "ok", "a synced ticket on the plan is left alone"
+    assert mirror.jira_state == "pending", "the update's status move is in flight"
 
 
 async def test_only_the_items_that_asked_are_queued(client, member, task_type):

@@ -7,10 +7,11 @@ as-is."""
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+
+from schemas import UtcDatetime
 
 CHECK_STATUSES = Literal[
     "fail",
@@ -99,10 +100,13 @@ class McqReviewJobSummary(BaseModel):
     id: int
     filename: str
     status: str
-    created_at: datetime
+    created_at: UtcDatetime
+    # Rows through review so far (progress); the total isn't stored yet.
+    row_count: int | None = None
+    reviewed_count: int | None = 0
 
 
 class McqReviewJobDetail(McqReviewJobSummary):
     error: str | None
     result: MCQReviewResult | None
-    updated_at: datetime
+    updated_at: UtcDatetime

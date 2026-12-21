@@ -129,7 +129,7 @@ async def by_question_type(s: an.Scope = TeamScope, db: AsyncSession = DB):
 async def by_customer(
     limit: int = Query(20, ge=1, le=100), s: an.Scope = TeamScope, db: AsyncSession = DB
 ):
-    return await an.by_customer(db, s, limit)
+    return await an.customers(db, s, limit)
 
 
 @router.get("/effort-breakdown", dependencies=[admin_only])

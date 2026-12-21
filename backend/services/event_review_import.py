@@ -419,7 +419,8 @@ async def run_import(job_id: int) -> None:
             .options(undefer(EventReviewImportJob.source_file))
             .where(EventReviewImportJob.id == job_id)
         )
-        if job is None or job.status != "ready_for_review":
+        # "importing" = the confirm route already claimed it (see there).
+        if job is None or job.status not in ("ready_for_review", "importing"):
             return
         job.status = "importing"
         await db.commit()

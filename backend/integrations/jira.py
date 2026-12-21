@@ -19,7 +19,8 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from core.config import settings
 from core.database import Session
@@ -87,7 +88,12 @@ async def _send(c: httpx.AsyncClient, method: str, path: str, **kw) -> httpx.Res
     429 carries Retry-After and must be obeyed — ignoring it is how an account
     gets throttled harder. 5xx is transient, so back off. 4xx is our mistake and
     retrying just repeats it, so it returns immediately.
+
+    Except a 5xx on issue *create*: Jira can 502 after it has already made the
+    issue, and re-POSTing is how duplicate tickets were born. That one fails
+    instead, and the retry path finds the issue by its label (`_find_labelled`).
     """
+    retry_5xx = not (method == "POST" and path == "/rest/api/3/issue")
     delay = 1.0
     for attempt in range(4):
         r = await c.request(method, path, **kw)
@@ -97,7 +103,7 @@ async def _send(c: httpx.AsyncClient, method: str, path: str, **kw) -> httpx.Res
                 "jira rate limited, waiting %.1fs (attempt %d)", wait, attempt + 1
             )
             await asyncio.sleep(min(wait, 60))
-        elif 500 <= r.status_code < 600:
+        elif 500 <= r.status_code < 600 and retry_5xx:
             log.warning("jira %s on %s, retrying in %.1fs", r.status_code, path, delay)
             await asyncio.sleep(delay)
         else:
@@ -187,8 +193,6 @@ async def option_ids(
         )
         if not force_refresh and not stale:
             return row.value
-        await db.delete(row)
-        await db.flush()
 
     r = await c.get("/rest/api/3/issue/createmeta/TCE/issuetypes")
     # Jira's own issue type names carry stray whitespace ("HC Request " with a
@@ -211,8 +215,15 @@ async def option_ids(
             ("question_type", f["question_type"]),
         )
     }
-    db.add(IntegrationSetting(key=key, value=value))
-    await db.commit()
+    # Upsert, and no commit: two pushes refreshing at once used to race on a
+    # delete+insert, and a commit here ended the caller's transaction mid-push.
+    await db.execute(
+        pg_insert(IntegrationSetting)
+        .values(key=key, value=value)
+        .on_conflict_do_update(
+            index_elements=["key"], set_={"value": value, "updated_at": func.now()}
+        )
+    )
     return value
 
 
@@ -245,8 +256,8 @@ async def _account_id(db, c: httpx.AsyncClient, member) -> str | None:
     users = r.json() if r.status_code < 400 else []
     if not isinstance(users, list) or not users:
         return None
+    # Saved with the caller's commit, not here — see `option_ids`.
     member.jira_account_id = users[0]["accountId"]
-    await db.commit()
     return member.jira_account_id
 
 
@@ -320,6 +331,8 @@ async def create_issue(
         "description": _adf(_describe(entry, item)),
         "issuetype": {"name": issue_type},
     }
+    if (item_id := getattr(item, "id", None)) is not None:
+        fields["labels"] = [label_for(item_id)]
     if item.due_at:
         fields["duedate"] = item.due_at.isoformat()
         fields[f["due_at"]] = item.due_at.isoformat()
@@ -370,6 +383,11 @@ async def create_issue(
             )
 
         r = await _send(c, "POST", "/rest/api/3/issue", json={"fields": fields})
+        if r.status_code == 400 and "labels" in r.text and "labels" in fields:
+            # A project whose create screen lacks Labels rejects the field;
+            # the row claim still prevents duplicates without it.
+            del fields["labels"]
+            r = await _send(c, "POST", "/rest/api/3/issue", json={"fields": fields})
         if r.status_code >= 400:
             raise RuntimeError(_explain(r))
         key = r.json()["key"]
@@ -394,6 +412,33 @@ async def create_issue(
                     e,
                 )
     return key, f"{settings.JIRA_BASE_URL}/browse/{key}", link_warning
+
+
+def label_for(item_id: int) -> str:
+    """Stamped on every issue this app creates, so a create whose response
+    was lost (timeout, 5xx after commit) can be found and adopted instead of
+    filed a second time — and so the history sync can tell it's ours."""
+    return f"cpulse-item-{item_id}"
+
+
+async def _find_labelled(item_id: int) -> str | None:
+    """The key of an issue already created for this item, if any."""
+    async with _client() as c:
+        r = await _send(
+            c,
+            "GET",
+            "/rest/api/3/search/jql",
+            params={
+                "jql": f'labels = "{label_for(item_id)}"',
+                "fields": "key",
+                "maxResults": 1,
+            },
+        )
+    if r.status_code >= 400:
+        # Unknown is not "none": creating blind is exactly the duplicate risk.
+        raise RuntimeError(f"cannot check for an existing issue: {_explain(r)}")
+    issues = r.json().get("issues") or []
+    return issues[0].get("key") if issues else None
 
 
 async def _link_parent(
@@ -584,24 +629,95 @@ async def _audit(db, action: str, item: EntryItem, detail: dict) -> None:
     )
 
 
+# States a create may be (re)claimed from. `creating` is deliberately absent:
+# it means a create is in flight, and only the sweep's stale-claim reset
+# hands it back.
+_CLAIMABLE = ("pending", "failed", "deferred")
+
+
+def _fail(item: EntryItem, op: str, e: Exception) -> None:
+    item.jira_state, item.jira_op, item.jira_error = "failed", op, str(e)[:500]
+
+
+def _defer(item: EntryItem, op: str, e: Exception) -> None:
+    """Writes are off: park it for the sweep to pick up once they're on."""
+    item.jira_state, item.jira_op, item.jira_error = "deferred", op, str(e)
+
+
+def _done(item: EntryItem) -> None:
+    item.jira_state, item.jira_op, item.jira_error = "ok", None, None
+
+
 async def push_item(item_id: int) -> None:
     """Create the Jira issue for one item. Runs after the response is sent, so
-    a slow or broken Jira never blocks someone saving their plan."""
+    a slow or broken Jira never blocks someone saving their plan.
+
+    Claims the row first (`pending|failed|deferred` -> `creating`, only while
+    it has no key) so the request path, the sweep and an admin retry can't
+    all create a ticket for the same item. Then looks for an issue already
+    carrying this item's label before creating one, which covers the case of
+    a create that succeeded in Jira but whose response never arrived."""
     async with Session() as db:
-        item = await db.get(EntryItem, item_id)
-        if item is None or item.jira_issue_key:
+        claimed = await db.scalar(
+            update(EntryItem)
+            .where(
+                EntryItem.id == item_id,
+                EntryItem.jira_issue_key.is_(None),
+                EntryItem.jira_state.in_(_CLAIMABLE),
+            )
+            .values(jira_state="creating", jira_op="create", updated_at=func.now())
+            .returning(EntryItem.id)
+        )
+        await db.commit()
+        if claimed is None:
             return
+        item = await db.get(EntryItem, item_id)
         entry = await db.get(DailyEntry, item.entry_id)
         try:
-            key, url, link_warning = await create_issue(db, entry, item)
-            item.jira_issue_key, item.jira_issue_url = key, url
-            item.jira_state, item.jira_error = "ok", link_warning
-            await _audit(db, "jira.create", item, {"pipeline": item.pipeline})
-            if item.status != "open":
-                # Just created as a Content Task above, whatever `item.pipeline`
-                # says — the option lookup below must match that, not the
-                # reporting pipeline, or it fetches the wrong issue type's
-                # Task Type dropdown for the ticket that actually exists.
+            await config(db)
+            _writes_allowed()
+            adopted = await _find_labelled(item_id)
+            if adopted:
+                key, url, link_warning = (
+                    adopted,
+                    f"{settings.JIRA_BASE_URL}/browse/{adopted}",
+                    None,
+                )
+            else:
+                key, url, link_warning = await create_issue(db, entry, item)
+        except JiraDisabled as e:
+            if item.jira_wanted:
+                _defer(item, "create", e)
+            else:
+                item.jira_state, item.jira_op, item.jira_error = "none", None, str(e)
+            await db.commit()
+            return
+        except Exception as e:
+            _fail(item, "create", e)
+            log.warning("jira push failed for item %s: %s", item_id, e)
+            await db.commit()
+            return
+
+        # The key is saved before anything else can fail: losing it is what
+        # turns a later retry into a second ticket.
+        item.jira_issue_key, item.jira_issue_url = key, url
+        _done(item)
+        if link_warning:
+            item.jira_op, item.jira_error = "link", link_warning
+        await _audit(
+            db,
+            "jira.adopt" if adopted else "jira.create",
+            item,
+            {"pipeline": item.pipeline},
+        )
+        await db.commit()
+
+        if item.status != "open":
+            try:
+                # Just created as a Content Task above, whatever
+                # `item.pipeline` says — the option lookup must match that,
+                # not the reporting pipeline, or it fetches the wrong issue
+                # type's Task Type dropdown for the ticket that exists.
                 await transition(
                     db,
                     key,
@@ -611,17 +727,20 @@ async def push_item(item_id: int) -> None:
                     effort_minutes=item.effort_minutes,
                     task_type_name=item.task_type.name,
                 )
-        except JiraDisabled as e:
-            item.jira_state, item.jira_error = "none", str(e)
-        except Exception as e:
-            item.jira_state, item.jira_error = "failed", str(e)[:500]
-            log.warning("jira push failed for item %s: %s", item_id, e)
-        await db.commit()
+            except JiraDisabled as e:
+                _defer(item, "transition", e)
+            except Exception as e:
+                _fail(item, "transition", e)
+                log.warning("jira transition failed for item %s: %s", item_id, e)
+            await db.commit()
 
 
 async def push_status(item_id: int, status: str, note: str | None = None) -> None:
     """Moves the Jira issue, syncs our effort onto it, and reasserts task type
-    on the same transition call — see `transition()`'s task_type_name."""
+    on the same transition call — see `transition()`'s task_type_name.
+
+    `note` is posted as a transition comment. Retries pass none, so a retried
+    move doesn't repeat the comment the first attempt may already have left."""
     async with Session() as db:
         item = await db.get(EntryItem, item_id)
         if item is None or not item.jira_issue_key:
@@ -637,17 +756,17 @@ async def push_status(item_id: int, status: str, note: str | None = None) -> Non
                 pipeline=item.pipeline,
                 task_type_name=item.task_type.name,
             )
-            item.jira_state, item.jira_error = "ok", None
+            _done(item)
             await _audit(
                 db,
                 "jira.transition",
                 item,
                 {"to": status, "effort_minutes": item.effort_minutes},
             )
-        except JiraDisabled:
-            return
+        except JiraDisabled as e:
+            _defer(item, "transition", e)
         except Exception as e:
-            item.jira_state, item.jira_error = "failed", str(e)[:500]
+            _fail(item, "transition", e)
             log.warning("jira transition failed for item %s: %s", item_id, e)
         await db.commit()
 
@@ -699,13 +818,36 @@ async def push_fields(item_id: int) -> None:
                 )
             if r.status_code >= 400:
                 raise RuntimeError(_explain(r))
-            item.jira_state, item.jira_error = "ok", None
+            _done(item)
             await _audit(db, "jira.update_fields", item, {"summary": fields["summary"]})
-        except JiraDisabled:
-            return
+        except JiraDisabled as e:
+            _defer(item, "fields", e)
         except Exception as e:
-            item.jira_state, item.jira_error = "failed", str(e)[:500]
+            _fail(item, "fields", e)
             log.warning("jira field sync failed for item %s: %s", item_id, e)
+        await db.commit()
+
+
+async def push_link(item_id: int) -> None:
+    """Retry linking an already-created issue to its parent."""
+    async with Session() as db:
+        item = await db.get(EntryItem, item_id)
+        if item is None or not item.jira_issue_key or not item.parent_issue_key:
+            return
+        try:
+            cfg = await config(db)
+            _writes_allowed()
+            async with _client() as c:
+                await _link_parent(c, cfg, item.jira_issue_key, item.parent_issue_key)
+            _done(item)
+        except JiraDisabled as e:
+            _defer(item, "link", e)
+        except Exception as e:
+            # Still state 'ok': the ticket exists, only its link is missing.
+            item.jira_op = "link"
+            item.jira_error = (
+                f"Created but not linked to parent {item.parent_issue_key}: {e}"
+            )[:500]
         await db.commit()
 
 
@@ -749,46 +891,89 @@ async def cancel_issue(key: str) -> None:
                     raise RuntimeError(_explain(r))
         except Exception as e:
             log.warning("jira cancel failed for %s: %s", key, e)
+            # The item row is already gone, so the audit log is the only place
+            # a failed cancel can be found again.
+            db.add(
+                AuditLog(
+                    action="jira.cancel_failed",
+                    entity_type="jira_issue",
+                    entity_id=key,
+                    payload={"jira_issue_key": key, "error": str(e)[:500]},
+                )
+            )
+            await db.commit()
 
 
 async def sweep_pending(limit: int = 25, include_failed: bool = False) -> int:
     """BackgroundTasks die with the process — a restart mid-write strands items
-    on `pending`. That's always safe to retry automatically: it only ever
-    means a crash interrupted an in-flight write.
+    on `pending` (or a create mid-flight on `creating`). That's always safe to
+    retry automatically: it only ever means a crash interrupted a write. A
+    `creating` claim older than 10 minutes is handed back to `pending` first;
+    `push_item` then looks for the labelled issue before creating anything.
 
-    `failed` is different and NOT included by default. A failed write can be
-    a transient blip (worth retrying) or something permanent a retry can
-    never fix — a Jira workflow with no path to the target status, a deleted
-    or inaccessible issue. Retrying those automatically forever just re-hits
-    the same wall every 5 minutes, spamming logs and burning Jira API calls
-    for nothing. So `failed` is opt-in: pass `include_failed=True` for the
-    on-demand admin retry (a person decided to try again), while the
-    scheduled sweep (`core/scheduler._sweep_jira`) only ever touches
-    `pending`. Both states still share `ix_items_jira_retry` since both are
-    the same "needs a retry pass" query shape.
+    `pending` rows are only picked up once they're 2 minutes old, so the sweep
+    doesn't race the request's own background task for the same write.
 
-    Dispatches per item rather than always calling `push_item`: that no-ops
-    once `jira_issue_key` is set (see its own guard), so a failed *status
-    move* on an already-created ticket would otherwise sit retried-never —
-    it needs `push_status`, not another create attempt.
+    `deferred` (wanted while writes were off) is picked up once writes are on.
+
+    `failed` is NOT included by default. A failed write can be a transient
+    blip (worth retrying) or something permanent a retry can never fix — a
+    Jira workflow with no path to the target status, a deleted or inaccessible
+    issue. Retrying those automatically every 5 minutes just re-hits the same
+    wall. So `failed` (and a missing parent link) is opt-in: pass
+    `include_failed=True` for the on-demand admin retry.
+
+    Each row is retried with the operation that failed (`jira_op`): a create,
+    a status move, a field sync or a parent link. Retried moves never re-post
+    the notes comment.
     """
-    states = ("pending", "failed") if include_failed else ("pending",)
     async with Session() as db:
+        await db.execute(
+            update(EntryItem)
+            .where(
+                EntryItem.jira_state == "creating",
+                EntryItem.updated_at < func.now() - timedelta(minutes=10),
+            )
+            .values(jira_state="pending")
+        )
+        await db.commit()
+        due = [
+            (EntryItem.jira_state == "pending")
+            & (EntryItem.updated_at < func.now() - timedelta(minutes=2))
+        ]
+        if settings.JIRA_WRITES_ENABLED:
+            due.append(EntryItem.jira_state == "deferred")
+        if include_failed:
+            due += [
+                EntryItem.jira_state == "failed",
+                (EntryItem.jira_state == "ok") & (EntryItem.jira_op == "link"),
+            ]
         rows = (
             await db.execute(
                 select(
                     EntryItem.id,
                     EntryItem.jira_issue_key,
                     EntryItem.status,
-                    EntryItem.notes,
+                    EntryItem.jira_op,
                 )
-                .where(EntryItem.jira_state.in_(states))
+                .where(or_(*due))
                 .limit(limit)
             )
         ).all()
-    for item_id, jira_issue_key, status, notes in rows:
-        if jira_issue_key:
-            await push_status(item_id, status, notes)
-        else:
-            await push_item(item_id)
+    for item_id, jira_issue_key, status, op in rows:
+        await retry(item_id, jira_issue_key, status, op)
     return len(rows)
+
+
+async def retry(
+    item_id: int, jira_issue_key: str | None, status: str, op: str | None
+) -> None:
+    """Re-run whichever write is outstanding for one item."""
+    if not jira_issue_key:
+        await push_item(item_id)
+    elif op == "fields":
+        await push_fields(item_id)
+    elif op == "link":
+        await push_link(item_id)
+    else:
+        await push_status(item_id, status)

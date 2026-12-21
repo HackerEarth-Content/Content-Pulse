@@ -4,6 +4,7 @@ from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from schemas import UtcDatetime
 
 from core.orm import WEEKLY_PLAN_STATUSES
 
@@ -18,6 +19,13 @@ class WeeklyPlanItemPatch(BaseModel):
         default=None, pattern="^(" + "|".join(WEEKLY_PLAN_STATUSES) + ")$"
     )
     achievement: str | None = None
+    action: str | None = Field(default=None, min_length=1)
+
+
+class WeeklyPlanWindowOut(BaseModel):
+    week_start: date
+    can_add: bool
+    can_review: bool
 
 
 class WeeklyPlanItemOut(BaseModel):
@@ -30,7 +38,7 @@ class WeeklyPlanItemOut(BaseModel):
     action: str
     achievement: str | None
     status: str
-    updated_at: datetime
+    updated_at: UtcDatetime
 
     @classmethod
     def of(cls, item) -> WeeklyPlanItemOut:

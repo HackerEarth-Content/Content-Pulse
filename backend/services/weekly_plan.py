@@ -8,7 +8,7 @@ on a Friday.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import or_, select
@@ -87,13 +87,27 @@ async def close_override(db: AsyncSession) -> None:
     await db.commit()
 
 
+def current_week_start() -> date:
+    d = today()
+    return d - timedelta(days=d.weekday())
+
+
+async def window(db: AsyncSession) -> dict:
+    """What the client may do right now — computed here so the browser clock
+    never decides it. Monday or Friday (or an active override) opens adding;
+    Friday (or a Friday override) opens achievements."""
+    phase = await _active_override_phase(db)
+    return {
+        "week_start": current_week_start(),
+        "can_add": today().weekday() in (0, 4) or phase is not None,
+        "can_review": is_friday() or phase == "friday",
+    }
+
+
 async def _guard_add_window(db: AsyncSession) -> None:
-    # Monday (filing) or Friday (extra rows) only — see WeeklyPlan.tsx for the
-    # matching client-side time-of-day narrowing within those two days. An
-    # active admin override stands in for either day.
-    if today().weekday() in (0, 4):
-        return
-    if await _active_override_phase(db):
+    # Monday (filing) or Friday (extra rows) only. An active admin override
+    # stands in for either day.
+    if (await window(db))["can_add"]:
         return
     raise err(
         422,
@@ -127,7 +141,11 @@ async def list_items_for_all(
         await db.scalars(
             select(WeeklyPlanItem)
             .join(Member, Member.id == WeeklyPlanItem.member_id)
-            .where(WeeklyPlanItem.week_start == week_start, Member.is_active.is_(True))
+            .where(
+                WeeklyPlanItem.week_start == week_start,
+                Member.is_active.is_(True),
+                Member.is_placeholder.is_(False),
+            )
             .order_by(Member.display_name, WeeklyPlanItem.id)
         )
     )
@@ -140,6 +158,15 @@ async def create_item(
     action: str,
 ) -> WeeklyPlanItem:
     await _guard_add_window(db)
+    # The override only ever opens today's window, so it never targets
+    # another week either.
+    if week_start != current_week_start():
+        raise err(
+            422,
+            "bad_week",
+            "Weekly plan items can only be added to the current week "
+            f"(starting {current_week_start().isoformat()}).",
+        )
     item = WeeklyPlanItem(
         member_id=member_id, week_start=week_start, action=action.strip()
     )
@@ -152,14 +179,23 @@ async def create_item(
 async def patch_item(
     db: AsyncSession,
     item_id: int,
-    member_id: int,
+    member_id: int | None,
     *,
     status: str | None,
     achievement: str | None,
+    action: str | None = None,
 ) -> WeeklyPlanItem:
     item = await db.get(WeeklyPlanItem, item_id)
-    if item is None or item.member_id != member_id:
+    # member_id None = an admin moving someone's status (route enforces that).
+    if item is None or (member_id is not None and item.member_id != member_id):
         raise err(404, "not_found", "No such item.")
+
+    if action is not None:
+        # Rewording is filing under another name — same window as adding.
+        await _guard_add_window(db)
+        if not action.strip():
+            raise err(422, "empty_action", "The action can't be empty.")
+        item.action = action.strip()
 
     if status is not None:
         if status not in SETTABLE_STATUSES:
@@ -184,11 +220,30 @@ async def patch_item(
     return item
 
 
+async def delete_item(
+    db: AsyncSession, item_id: int, member_id: int | None, *, is_lead: bool
+) -> None:
+    """The owner, inside the add window; a lead, any time."""
+    item = await db.get(WeeklyPlanItem, item_id)
+    if item is None or (not is_lead and item.member_id != member_id):
+        raise err(404, "not_found", "No such item.")
+    if not is_lead:
+        await _guard_add_window(db)
+    await db.delete(item)
+    await db.commit()
+
+
 async def completion(db: AsyncSession, week_start: date) -> dict:
     """How many active members have filed at all, and how many have moved
     at least one item off `yet_to_start` or recorded an achievement — the two
     numbers the Monday/Friday 11:59pm Slack digest reports."""
-    active = set(await db.scalars(select(Member.id).where(Member.is_active.is_(True))))
+    active = set(
+        await db.scalars(
+            select(Member.id).where(
+                Member.is_active.is_(True), Member.is_placeholder.is_(False)
+            )
+        )
+    )
     filed = set(
         await db.scalars(
             select(WeeklyPlanItem.member_id)

@@ -95,7 +95,10 @@ def pipeline_for(issue_type: str | None) -> str:
 KINDS = ("plan", "update")
 SOURCES = ("web", "slack", "api", "import", "jira")
 ROLES = ("content", "ae", "manager", "admin")
-JIRA_STATES = ("none", "pending", "ok", "failed")
+JIRA_STATES = ("none", "pending", "creating", "ok", "failed", "deferred")
+# What a failed (or link-warned) Jira write was doing, so a retry repeats that
+# operation instead of guessing from whether a key exists.
+JIRA_OPS = ("create", "transition", "fields", "cancel", "link")
 # Deliberately its own vocabulary, not STATUSES — a weekly plan item is never
 # "open" or "closed", it's yet to start, in progress, blocked, or completed.
 WEEKLY_PLAN_STATUSES = ("yet_to_start", "in_progress", "blocked", "completed")
@@ -209,6 +212,11 @@ class Member(Timestamps, Base):
     jira_account_id: Mapped[str | None]
     role: Mapped[str] = mapped_column(default="content")
     is_active: Mapped[bool] = mapped_column(default=True)
+    # The Jira import's "Unassigned" bucket — holds real effort but is not a
+    # person, so rosters and roll calls skip it.
+    is_placeholder: Mapped[bool] = mapped_column(
+        default=False, server_default=text("false")
+    )
 
 
 # ── entries ───────────────────────────────────────────────────────────────────
@@ -296,11 +304,16 @@ class EntryItem(Timestamps, Base):
         Index("ix_items_status_due", "status", "due_at"),
         Index("ix_items_customer", "customer"),
         Index("ix_items_pipeline", "pipeline"),
+        # The history sync looks rows up by key. Not unique: live data may
+        # already hold duplicates (see scripts/find_duplicate_jira_rows.py).
+        Index("ix_items_jira_issue_key", "jira_issue_key"),
         # The background Jira writer's work queue.
         Index(
             "ix_items_jira_retry",
             "jira_state",
-            postgresql_where=text("jira_state IN ('pending', 'failed')"),
+            postgresql_where=text(
+                "jira_state IN ('pending', 'creating', 'failed', 'deferred')"
+            ),
         ),
     )
 
@@ -308,9 +321,11 @@ class EntryItem(Timestamps, Base):
     entry_id: Mapped[int] = mapped_column(
         ForeignKey("daily_entries.id", ondelete="CASCADE")
     )
-    # Set on update rows: the plan row this one reports progress on.
+    # Set on update rows: the plan row this one reports progress on. CASCADE:
+    # a mirror whose plan row is gone would otherwise turn into a "real" row
+    # and be counted by analytics, which skips mirrors.
     plan_item_id: Mapped[int | None] = mapped_column(
-        ForeignKey("entry_items.id", ondelete="SET NULL")
+        ForeignKey("entry_items.id", ondelete="CASCADE")
     )
     task_type_id: Mapped[int] = mapped_column(ForeignKey("task_types.id"))
     customer: Mapped[str | None]
@@ -369,6 +384,7 @@ class EntryItem(Timestamps, Base):
     jira_issue_url: Mapped[str | None]
     jira_state: Mapped[str] = mapped_column(default="none")
     jira_error: Mapped[str | None] = mapped_column(Text)
+    jira_op: Mapped[str | None]
     # True when a periodic check no longer finds this issue key in Jira — it
     # was deleted there. We never delete our own row for it: that would erase
     # history for something that was, at some point, real logged work.
@@ -566,6 +582,9 @@ class SyncCursor(Base):
     last_synced_at: Mapped[datetime | None]
     last_status: Mapped[str | None]
     last_error: Mapped[str | None] = mapped_column(Text)
+    # When the current/last run began — with last_status='running' it tells
+    # the UI how long a sync has been in flight.
+    started_at: Mapped[datetime | None]
 
 
 class IntegrationSetting(Base):
@@ -709,6 +728,12 @@ class McqReviewJob(Base):
     filename: Mapped[str]
     status: Mapped[str] = mapped_column(default="uploaded")
     error: Mapped[str | None] = mapped_column(Text)
+    # Rows in the upload, set once parsed; the progress bar's denominator.
+    row_count: Mapped[int | None]
+    # Rows reviewed so far, so the client can show progress against row_count.
+    reviewed_count: Mapped[int | None] = mapped_column(
+        default=0, server_default=text("0")
+    )
     # The MCQReviewResult schema (question_reviews + set_summary) once done.
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # The raw bytes of the uploaded workbook, kept so the reviewed-sheet

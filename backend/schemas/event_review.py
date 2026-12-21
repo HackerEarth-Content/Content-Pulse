@@ -5,12 +5,13 @@ never persisted; only the review-state fields below are ours."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Literal
 
-import re
-
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+from schemas import UtcDatetime
 
 _SLUG = re.compile(r"[A-Za-z0-9-]+")
 
@@ -51,7 +52,7 @@ class QuestionRow(BaseModel):
     content_created_at: str | None = None
 
     last_verdict: VERDICTS | None = None
-    last_reviewed_at: datetime | None = None
+    last_reviewed_at: UtcDatetime | None = None
     last_reviewed_slug: str | None = None
     last_reviewed_by: MemberRef | None = None
     issue_summary: str | None = None
@@ -70,12 +71,15 @@ class QuestionRow(BaseModel):
     l2_status: L2_STATUSES = "not_requested"
     l2_comments: str | None = None
     l2_verdict: VERDICTS | None = None
+    # Echo back as `expected_updated_at` on submit to get a 409 instead of
+    # overwriting a verdict someone else saved in the meantime.
+    updated_at: UtcDatetime | None = None
 
 
 class RecentlyReviewed(BaseModel):
     setter_template_id: int
     by: str
-    at: datetime
+    at: UtcDatetime
 
 
 class EventReviewSummary(BaseModel):
@@ -97,6 +101,7 @@ class SubmitIn(BaseModel):
     setter_template_ids: list[int]
     status: VERDICTS
     note: str | None = None
+    expected_updated_at: datetime | None = None
 
     @model_validator(mode="after")
     def note_required_for_issues(self) -> "SubmitIn":
@@ -129,6 +134,7 @@ class L2SubmitIn(BaseModel):
     setter_template_ids: list[int]
     verdict: VERDICTS
     comment: str | None = None
+    expected_updated_at: datetime | None = None
 
     @model_validator(mode="after")
     def comment_required_for_issues(self) -> "L2SubmitIn":
@@ -150,11 +156,11 @@ class EventListItem(BaseModel):
     l1_done: int
     fully_validated: int
     created_by: MemberRef | None = None
-    synced_at: datetime
+    synced_at: UtcDatetime
 
 
 class HistoryEntry(BaseModel):
-    at: datetime
+    at: UtcDatetime
     event_slug: str
     level: Literal["l1", "l2"]
     by: str

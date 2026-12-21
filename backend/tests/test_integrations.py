@@ -63,6 +63,15 @@ async def cached_options():
 # ── Jira ──────────────────────────────────────────────────────────────────────
 
 
+async def _queue(item_id: int) -> None:
+    """What `mark_pending` does for an opted-in item, without the request's
+    own background push (which would run before the test's mock is in place)."""
+    async with Session() as db:
+        item = await db.get(EntryItem, item_id)
+        item.jira_wanted, item.jira_state = True, "pending"
+        await db.commit()
+
+
 async def test_push_item_stores_key_and_marks_ok(
     client, member, task_type, monkeypatch
 ):
@@ -81,6 +90,7 @@ async def test_push_item_stores_key_and_marks_ok(
     monkeypatch.setattr(
         jira, "_client", transport(lambda r: httpx.Response(201, json={"key": "TCE-1"}))
     )
+    await _queue(item_id)
     await jira.push_item(item_id)
 
     async with Session() as db:
@@ -111,6 +121,7 @@ async def test_push_item_records_failure_without_losing_the_task(
             lambda r: httpx.Response(403, json={"errorMessages": ["no permission"]})
         ),
     )
+    await _queue(item_id)
     await jira.push_item(item_id)
 
     async with Session() as db:
@@ -245,10 +256,13 @@ async def test_jira_disabled_is_not_a_failure(client, member, task_type, monkeyp
         )
     ).json()
     monkeypatch.setattr(settings, "JIRA_API_TOKEN", "")
+    await _queue(plan["items"][0]["id"])
     await jira.push_item(plan["items"][0]["id"])
 
     async with Session() as db:
-        assert (await db.get(EntryItem, plan["items"][0]["id"])).jira_state == "none"
+        item = await db.get(EntryItem, plan["items"][0]["id"])
+        # Wanted a ticket while Jira was off: parked for the sweep, not failed.
+        assert item.jira_state == "deferred" and item.jira_op == "create"
 
 
 # ── Slack ─────────────────────────────────────────────────────────────────────
@@ -556,6 +570,7 @@ async def test_created_issue_carries_every_field(
         return httpx.Response(200, json={"fields": {}})
 
     monkeypatch.setattr(jira, "_client", transport(handler))
+    await _queue(plan["items"][0]["id"])
     await jira.push_item(plan["items"][0]["id"])
 
     assert sent["customfield_10233"] == 4, "question count"
@@ -624,6 +639,7 @@ async def test_created_issue_carries_every_question_type_selected(
         return httpx.Response(200, json={"fields": {}})
 
     monkeypatch.setattr(jira, "_client", transport(handler))
+    await _queue(plan["items"][0]["id"])
     await jira.push_item(plan["items"][0]["id"])
 
     assert sorted(o["id"] for o in sent["customfield_10235"]) == ["10247", "10250"]
@@ -669,6 +685,7 @@ async def test_assignee_resolved_from_email_and_cached(
         return httpx.Response(200, json={"fields": {}})
 
     monkeypatch.setattr(jira, "_client", transport(handler))
+    await _queue(plan["items"][0]["id"])
     await jira.push_item(plan["items"][0]["id"])
 
     assert searched == ["person@example.com"]

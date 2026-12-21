@@ -13,6 +13,7 @@ from schemas.weekly_plan import (
     WeeklyPlanItemPatch,
     WeeklyPlanOverrideIn,
     WeeklyPlanOverrideOut,
+    WeeklyPlanWindowOut,
 )
 from services import weekly_plan as svc
 
@@ -75,18 +76,42 @@ async def patch_weekly_plan_item(
     db: AsyncSession = Depends(get_session),
     viewer: Viewer = Depends(get_viewer),
 ):
-    # Visibility can extend to a lead; edit rights never do — only the row's
-    # own member may change its status or record an achievement on it.
-    if viewer.member is None:
+    # Only the row's own member may reword it or record an achievement. An
+    # admin may also move the status of anyone's item, in any week.
+    status_only = body.action is None and body.achievement is None
+    admin_status = viewer.role in ADMINS and status_only
+    if viewer.member is None and not admin_status:
         raise svc.err(403, "no_member", "Your account isn't linked to a team member.")
     item = await svc.patch_item(
         db,
         item_id,
-        viewer.member.id,
+        None if admin_status else viewer.member.id,
         status=body.status,
         achievement=body.achievement,
+        action=body.action,
     )
     return WeeklyPlanItemOut.of(item)
+
+
+@router.delete("/items/{item_id}", status_code=204)
+async def delete_weekly_plan_item(
+    item_id: int,
+    db: AsyncSession = Depends(get_session),
+    viewer: Viewer = Depends(get_viewer),
+):
+    if viewer.member is None and not viewer.is_lead:
+        raise svc.err(403, "no_member", "Your account isn't linked to a team member.")
+    await svc.delete_item(
+        db,
+        item_id,
+        viewer.member.id if viewer.member else None,
+        is_lead=viewer.is_lead,
+    )
+
+
+@router.get("/window", response_model=WeeklyPlanWindowOut)
+async def weekly_plan_window(db: AsyncSession = Depends(get_session)):
+    return await svc.window(db)
 
 
 @router.get(

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from schemas import UtcDatetime
 
 from core.orm import PIPELINES, STATUSES
 
@@ -68,6 +69,9 @@ class Scheduled(BaseModel):
     """
 
     post_at: datetime | None = None
+    # A client-generated id for this submission. Sending the same one again
+    # (a retry after a lost response) returns the original entry, not a copy.
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class PlanIn(Scheduled):
@@ -152,6 +156,7 @@ class ItemOut(ORMModel):
     jira_issue_key: str | None
     jira_issue_url: str | None
     jira_state: str
+    jira_op: str | None
     jira_error: str | None
     jira_missing: bool
     parent_issue_key: str | None
@@ -177,6 +182,7 @@ class ItemOut(ORMModel):
                     "jira_issue_key",
                     "jira_issue_url",
                     "jira_state",
+                    "jira_op",
                     "jira_error",
                     "jira_missing",
                     "parent_issue_key",
@@ -199,7 +205,7 @@ class EntryOut(ORMModel):
     member: str
     raw_text: str | None
     source: str
-    updated_at: datetime
+    updated_at: UtcDatetime
     post_at: datetime | None
     posted_at: datetime | None
     items: list[ItemOut]
@@ -303,7 +309,7 @@ class StatusEventOut(ORMModel):
     to_status: str
     source: str
     note: str | None
-    changed_at: datetime
+    changed_at: UtcDatetime
 
 
 class MemberOut(ORMModel):

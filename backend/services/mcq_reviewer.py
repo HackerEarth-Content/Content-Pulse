@@ -47,6 +47,7 @@ from langsmith.wrappers import wrap_openai
 from openai import AsyncOpenAI
 from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel
+from sqlalchemy import update
 
 from core.config import settings
 from core.database import Session
@@ -1116,6 +1117,7 @@ async def review_mcqs(
     rows: list[ParsedRow],
     taxonomy_block: str,
     taxonomy_tags: set[str] | None = None,
+    on_progress=None,
 ) -> MCQReviewResult:
     """Run every stage and assemble the result. See the module docstring.
     `taxonomy_tags` is the tag list used for the deterministic membership
@@ -1137,6 +1139,13 @@ async def review_mcqs(
     for r in rows:
         findings[r.row_number].extend(deterministic_findings(r, taxonomy))
     llm_rows = [r for r in rows if not _blocked(findings[r.row_number])]
+
+    async def progress(n: int) -> None:
+        # Progress is "rows through the review stage"; blocked rows are done now.
+        if on_progress and n:
+            await on_progress(n)
+
+    await progress(len(rows) - len(llm_rows))
 
     # Exact duplicates are also deterministic; those rows skip adjudication.
     dup_rows = [r for r in llm_rows if r.is_structurally_valid]
@@ -1169,10 +1178,13 @@ async def review_mcqs(
                 )
 
     async def stage_review() -> None:
+        async def one(b: list[ParsedRow]) -> dict:
+            res = await bounded(_review_rows, b, system, taxonomy_available)
+            await progress(len(b))
+            return res
+
         batches = _chunks(llm_rows, CHUNK_SIZE)
-        results = await asyncio.gather(
-            *(bounded(_review_rows, b, system, taxonomy_available) for b in batches)
-        )
+        results = await asyncio.gather(*(one(b) for b in batches))
         for res in results:
             for n, fs in res.items():
                 findings[n].extend(fs)
@@ -1355,6 +1367,27 @@ def build_reviewed_workbook(
     return buf.getvalue()
 
 
+FRIENDLY_ERRORS = {
+    "llm_failure": "The AI reviewers couldn't finish this file. Please try again in a few minutes.",
+    "unexpected": "Something went wrong while reviewing this file. Please try again, or contact the team if it keeps happening.",
+}
+
+
+async def _add_reviewed(job_id: int, n: int) -> None:
+    """Bump the job's progress counter in its own short session — the job's
+    session is mid-review. Never lets a progress write fail the review."""
+    try:
+        async with Session() as db:
+            await db.execute(
+                update(McqReviewJob)
+                .where(McqReviewJob.id == job_id)
+                .values(reviewed_count=McqReviewJob.reviewed_count + n)
+            )
+            await db.commit()
+    except Exception:
+        log.warning("mcq_reviewer: progress update failed for job %s", job_id)
+
+
 async def run_review_job(job_id: int, content: bytes) -> None:
     """The background task kicked off by POST /api/utils/mcq-reviewer. Opens
     its own DB session — the request's session is gone by the time a
@@ -1384,6 +1417,7 @@ async def run_review_job(job_id: int, content: bytes) -> None:
         try:
             await _stage("parsing")
             rows = parse_workbook(content, job.filename)
+            job.row_count = len(rows)
             await _stage("parsed", row_count=len(rows))
 
             await _stage("reviewing")
@@ -1393,6 +1427,7 @@ async def run_review_job(job_id: int, content: bytes) -> None:
                 rows,
                 taxonomy_block,
                 taxonomy_tags,
+                on_progress=lambda n: _add_reviewed(job_id, n),
                 langsmith_extra={
                     "name": f"mcq_reviewer.review_set[{job.filename}]",
                     "metadata": {
@@ -1404,14 +1439,18 @@ async def run_review_job(job_id: int, content: bytes) -> None:
             )
 
             job.result = result.model_dump(mode="json")
+            job.reviewed_count = len(rows)
             await _stage("done", row_count=len(rows))
+        # `job.error` is what the user reads; the raw error stays in the log
+        # and the audit payload.
         except TemplateValidationError as e:
-            job.error = str(e)
+            job.error = str(e)  # already written for the user
             await _stage("failed", error=str(e), reason="template_validation")
         except ReviewFailedError as e:
-            job.error = str(e)
+            log.warning("mcq_reviewer: job %s review failed: %s", job_id, e)
+            job.error = FRIENDLY_ERRORS["llm_failure"]
             await _stage("failed", error=str(e), reason="llm_failure")
         except Exception as e:  # pragma: no cover - unexpected, never leave a job stuck
             log.exception("mcq_reviewer: job %s crashed", job_id)
-            job.error = f"Unexpected error: {e}"
+            job.error = FRIENDLY_ERRORS["unexpected"]
             await _stage("failed", error=str(e), reason="unexpected")

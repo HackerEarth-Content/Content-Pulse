@@ -11,7 +11,7 @@ from collections import Counter
 from datetime import date
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import selectinload
 
 from core.config import settings
@@ -311,6 +311,10 @@ async def notify_review(member: Member, text: str) -> bool:
         return False
 
 
+# Placeholder `slack_reply_ts` while a post is in flight (see post_entry).
+POSTING = "posting"
+
+
 async def post_entry(entry_id: int) -> None:
     """Only plans get posted — the parent-per-plan-with-per-ticket-thread
     shape from `_post_plan`. A `kind="update"` entry is always the New
@@ -320,21 +324,41 @@ async def post_entry(entry_id: int) -> None:
     already posted."""
     channel = settings.SLACK_CHANNEL
     async with Session() as db:
+        # Claim the row before posting: the scheduler, the digest and the
+        # request's own background task can all reach here at once, and a
+        # check-then-post let two of them both post the plan.
+        claimed = await db.scalar(
+            update(DailyEntry)
+            .where(
+                DailyEntry.id == entry_id,
+                DailyEntry.kind == "plan",
+                DailyEntry.slack_reply_ts.is_(None),
+            )
+            .values(slack_reply_ts=POSTING)
+            .returning(DailyEntry.id)
+        )
+        await db.commit()
+        if claimed is None:
+            return
         entry = await db.scalar(
             select(DailyEntry)
             .options(selectinload(DailyEntry.items))
             .where(DailyEntry.id == entry_id)
         )
-        if entry is None or entry.slack_reply_ts or entry.kind != "plan":
-            return
         try:
             mention = await _pinned_mention(db)
             await _post_plan(db, channel, entry, mention)
-        except SlackDisabled:
-            await db.rollback()
         except Exception as e:
             await db.rollback()
-            log.warning("slack post failed for entry %s: %s", entry_id, e)
+            if not isinstance(e, SlackDisabled):
+                log.warning("slack post failed for entry %s: %s", entry_id, e)
+            # Parent never went out: release the claim so a later run retries.
+            await db.execute(
+                update(DailyEntry)
+                .where(DailyEntry.id == entry_id, DailyEntry.slack_reply_ts == POSTING)
+                .values(slack_reply_ts=None)
+            )
+            await db.commit()
 
 
 async def post_digest(on: date, kind: str, dry_run: bool = False) -> dict:
@@ -372,7 +396,7 @@ async def post_digest(on: date, kind: str, dry_run: bool = False) -> dict:
 
 # ── roll call: who's planned/updated today, who hasn't ───────────────────────
 
-# email -> Slack user id, or None if it doesn't resolve. In-process only: the
+# email -> Slack user id (hits only; misses retry next time). In-process only: the
 # mapping doesn't change within a run, and there's no reason to hit Slack
 # twice a day for the same handful of people.
 # ponytail: resets on restart; a persistent mapping is the upgrade if lookups
@@ -395,13 +419,15 @@ async def _mention(
         return f"<@{slack_user_id}>"
     if not email:
         return display_name
-    if email not in _slack_id_cache:
+    user_id = _slack_id_cache.get(email)
+    if user_id is None:
         try:
             body = await _call("users.lookupByEmail", {"email": email})
-            _slack_id_cache[email] = body["user"]["id"]
+            # Only hits are cached: a failure (rate limit, a token briefly
+            # missing a scope) used to stop @mentions until the next restart.
+            user_id = _slack_id_cache[email] = body["user"]["id"]
         except Exception:
-            _slack_id_cache[email] = None
-    user_id = _slack_id_cache[email]
+            user_id = None
     return f"<@{user_id}>" if user_id else display_name
 
 
@@ -652,6 +678,7 @@ async def post_weekly_plan_status(
     """
     from core.orm import WeeklyPlanItem
     from services.holidays import holiday_name
+    from services.weekly_plan import completion
 
     async with Session() as db:
         holiday = await holiday_name(db, ist_today())
@@ -664,12 +691,16 @@ async def post_weekly_plan_status(
                 )
                 .where(
                     Member.is_active.is_(True),
+                    Member.is_placeholder.is_(False),
                     Member.display_name.notin_(_TEST_FIXTURE_NAMES),
                     Member.email.is_distinct_from(settings.SLACK_PLAN_MENTION_EMAIL),
                 )
                 .order_by(Member.display_name)
             )
         )
+        # The headline numbers are the app's own (Weekly Plan page), so the
+        # post and the page never disagree.
+        counts = await completion(db, week_start)
         mention = await _pinned_mention(db)
         items_by_member: dict[int, list[tuple[str, str, str]]] = {}
         for mid, action, achievement, status in await db.execute(
@@ -688,7 +719,11 @@ async def post_weekly_plan_status(
     updated_ids = {
         mid
         for mid, rows in items_by_member.items()
-        if any(status != "yet_to_start" for _, _, status in rows)
+        # Same rule as services.weekly_plan.completion().
+        if any(
+            status != "yet_to_start" or achievement is not None
+            for _, achievement, status in rows
+        )
     }
     done_ids = filed_ids if phase == "monday" else updated_ids
     done = [row for row in active if row[0] in done_ids]
@@ -717,7 +752,10 @@ async def post_weekly_plan_status(
     verb = "filed" if phase == "monday" else "updated"
     total_actions = sum(len(rows) for rows in items_by_member.values())
 
-    summary = f"{len(done)} of {len(active)} people have {verb} this week's plan"
+    summary = (
+        f"{counts['filed' if phase == 'monday' else 'updated']} of "
+        f"{counts['active']} people have {verb} this week's plan"
+    )
     if phase == "monday":
         if total_actions:
             summary += (

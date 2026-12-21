@@ -17,15 +17,17 @@ picked at query time — no separate snapshot tables.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
 import logging
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from core.config import settings
 from core.database import Session
+from core.dates import TZ
 from core.orm import ContentIssue, IntegrationSetting, SyncCursor
+from core.sync_state import sync_run
 from integrations.jira import JiraDisabled, _client, _explain, config
 
 log = logging.getLogger(__name__)
@@ -139,7 +141,13 @@ def _row(issue: dict, field_ids: dict[str, str], base_url: str) -> dict:
         "test_slugs_impacted": _to_int(get("test_slugs_impacted")),
         "candidates_impacted": _to_int(get("candidates_impacted")),
         "customers_impacted": _to_int(get("customers_impacted")),
-        "created_at": datetime.fromisoformat(created) if created else None,
+        # Team-timezone wall time, naive: the overview's day/week bounds are
+        # IST dates, so a 00:30 IST Monday issue must not land on Sunday (UTC).
+        "created_at": (
+            datetime.fromisoformat(created).astimezone(TZ).replace(tzinfo=None)
+            if created
+            else None
+        ),
         "url": f"{base_url}/browse/{issue['key']}",
         "synced_at": func.now(),
     }
@@ -147,7 +155,16 @@ def _row(issue: dict, field_ids: dict[str, str], base_url: str) -> dict:
 
 async def sync(force: bool = False) -> dict:
     """Paginate the board and upsert. Safe to run on a timer or on demand —
-    the Monday scheduler job and a manual "sync now" both call this."""
+    the Monday scheduler job and a manual "sync now" both call this. One run
+    at a time: a second caller gets `started: False` instead of racing the
+    first into a unique violation."""
+    async with sync_run(CURSOR) as started:
+        if not started:
+            return {"started": False, "reason": "running"}
+        return {"started": True, **await _sync(force)}
+
+
+async def _sync(force: bool) -> dict:
     async with Session() as db:
         try:
             cfg = await config(db)
@@ -226,9 +243,23 @@ async def sync(force: bool = False) -> dict:
                 < datetime.combine(DEFAULT_FROM, datetime.min.time())
             )
         )
+        # A full run is the whole board, so a key it didn't return was
+        # deleted (or re-typed) in Jira. Skipped on an empty result, which is
+        # more likely a bad response than a genuinely empty board.
+        purged = deleted.rowcount
+        if seen:
+            purged += (
+                await db.execute(
+                    delete(ContentIssue).where(ContentIssue.issue_key.not_in(seen))
+                )
+            ).rowcount
         await _mark(db, "ok", None)
         await db.commit()
-        return {"ok": True, "synced": len(rows), "purged": deleted.rowcount}
+        return {
+            "ok": True,
+            "synced": len(rows),
+            "purged": purged,
+        }
 
 
 async def _mark(db, status: str, error: str | None) -> None:

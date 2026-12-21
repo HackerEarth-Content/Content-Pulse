@@ -9,7 +9,7 @@ deploy needed.
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,7 +36,25 @@ async def list_taxonomy(db: AsyncSession) -> list[SkillTaxonomyTag]:
 
 
 async def add_tag(db: AsyncSession, category: str, tag: str) -> SkillTaxonomyTag:
-    row = SkillTaxonomyTag(category=category.strip(), tag=tag.strip())
+    category, tag = " ".join(category.split()), " ".join(tag.split())
+    # "Programming languages" and "Programming Languages" are one category:
+    # reuse the casing already stored instead of starting a second group.
+    category = (
+        await db.scalar(
+            select(SkillTaxonomyTag.category)
+            .where(func.lower(SkillTaxonomyTag.category) == category.lower())
+            .limit(1)
+        )
+        or category
+    )
+    if await db.scalar(
+        select(SkillTaxonomyTag.id).where(
+            SkillTaxonomyTag.category == category,
+            func.lower(SkillTaxonomyTag.tag) == tag.lower(),
+        )
+    ):
+        raise _conflict(category, tag)
+    row = SkillTaxonomyTag(category=category, tag=tag)
     db.add(row)
     try:
         await db.commit()
