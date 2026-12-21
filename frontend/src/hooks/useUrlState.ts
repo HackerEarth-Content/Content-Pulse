@@ -26,8 +26,11 @@ export function useUrlState<T extends string>(
     (next: T | null, opts?: { push?: boolean }) => {
       if (!key || !active) return;
       setParams(
-        (prev) => {
-          const p = new URLSearchParams(prev);
+        () => {
+          // Not `prev`: React Router hands every call in one event the URL as
+          // of the last render, so a second setter (setAt then setSelected)
+          // would overwrite the first. The live URL already has it.
+          const p = new URLSearchParams(window.location.search);
           if (next === null || next === fallback || next === "") p.delete(key);
           else p.set(key, next);
           return p;
@@ -50,8 +53,8 @@ export function useSetUrlParams(): (values: Record<string, string | null>, opts?
     (values, opts) => {
       if (!active) return;
       setParams(
-        (prev) => {
-          const p = new URLSearchParams(prev);
+        () => {
+          const p = new URLSearchParams(window.location.search);
           for (const [k, v] of Object.entries(values)) {
             if (v === null || v === "") p.delete(k);
             else p.set(k, v);
