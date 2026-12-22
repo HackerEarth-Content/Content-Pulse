@@ -11,6 +11,7 @@ from core.database import get_session
 from core.dates import today
 from core.deps import ADMINS, LEADS, require_role
 from core.orm import SyncCursor
+from core.sync_state import reconcile_stale_runs
 from core.users import current_user
 from integrations import jira, slack
 from services import content_requests as cr
@@ -148,6 +149,7 @@ async def retry_pending():
 
 @router.get("/meta/sync-status")
 async def sync_status(db: AsyncSession = Depends(get_session)):
+    await reconcile_stale_runs()
     rows = await db.scalars(select(SyncCursor))
     return [
         {
