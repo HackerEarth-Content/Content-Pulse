@@ -22,7 +22,7 @@ from core.orm import (
     Member,
     SyncCursor,
 )
-from core.sync_state import sync_run
+from core.sync_state import reconcile_stale_runs, sync_run
 from integrations import jira
 from scripts import backfill_jira as bf
 
@@ -561,6 +561,38 @@ async def test_sync_run_lets_one_run_through_and_records_state():
     async with Session() as db:
         row = await db.get(SyncCursor, key)
         assert row.last_status == "error" and row.last_error == "redash down"
+
+
+async def test_dead_runs_are_cleared_and_live_ones_left_alone():
+    async def status(key):
+        async with Session() as db:
+            return (await db.get(SyncCursor, key)).last_status
+
+    live, dead = "pytest_sync_live", "pytest_sync_dead"
+    async with Session() as db:
+        await db.merge(SyncCursor(key=dead, last_status="running"))
+        await db.commit()
+    async with sync_run(live):
+        await reconcile_stale_runs()
+        assert await status(live) == "running"
+        assert await status(dead) == "error"
+
+
+async def test_cancelled_sync_records_error_and_reraises():
+    key, entered = "pytest_sync_cancel", asyncio.Event()
+
+    async def run():
+        async with sync_run(key):
+            entered.set()
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(run())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    async with Session() as db:
+        assert (await db.get(SyncCursor, key)).last_status == "error"
 
 
 @pytest_asyncio.fixture
