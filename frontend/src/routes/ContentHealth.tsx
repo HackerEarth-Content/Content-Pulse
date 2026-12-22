@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { api } from "../api";
+import { SERIES, STATE } from "../charts";
+import { HBars } from "../components/HBars";
 import { PeriodStepper, monthEnd, monthsSince } from "../components/PeriodStepper";
 import { RedashSyncDialog } from "../components/RedashSyncDialog";
 import {
-  Async, Button, Card, DataTable, PageHeader, Stat, SyncControl, Tabs,
+  Async, Button, Card, DataTable, PageHeader, Segmented, Stat, SyncControl, Tabs,
 } from "../components/ui";
 import { num, pct, teamToday } from "../format";
 import { useApi } from "../hooks/useApi";
@@ -34,6 +36,28 @@ const ACTION_HELP: Record<CoverageAction, string> = {
   prune: "Under 15 attempts per question and 60%+ never attempted. Consider pruning.",
   balanced: "Under 15 attempts per question and under 60% unused. No action needed.",
 };
+
+const ACTION_FILL: Record<CoverageAction, string> = {
+  add: STATE.error, top_up: STATE.warning, prune: STATE.neutral, balanced: STATE.success,
+};
+
+const TYPE_METRICS = [
+  { value: "candidates_attempted", label: "Candidate attempts" },
+  { value: "tests_with_qt", label: "Tests using it" },
+  { value: "tests_with_library", label: "With library questions" },
+  { value: "library_questions_used", label: "Library questions used" },
+] as const;
+type TypeMetric = (typeof TYPE_METRICS)[number]["value"];
+
+const TOPIC_METRICS = [
+  { value: "attempts", label: "Attempts" },
+  { value: "questions", label: "Questions" },
+  { value: "att_per_q", label: "Attempts per question" },
+  { value: "dead_pct", label: "Unused %" },
+  { value: "avg_health", label: "Avg health" },
+  { value: "difficulty", label: "Difficulty mix" },
+] as const;
+type TopicMetric = (typeof TOPIC_METRICS)[number]["value"];
 
 const monthLabel = (iso: string) =>
   new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-IN", { month: "long", year: "numeric", timeZone: "UTC" });
@@ -123,7 +147,10 @@ function HealthReport({
   // tests_published is the same platform-wide total on every row: read it once.
   const published = ranked[0]?.tests_published ?? null;
   const top = ranked[0];
-  const max = Math.max(1, top?.candidates_attempted ?? 0);
+  const [metric, setMetric] = useState<TypeMetric>("candidates_attempted");
+  const bars = ranked
+    .map((t) => ({ ...t, name: typeLabel(t.problem_type), value: t[metric] ?? 0 }))
+    .sort((a, b) => b.value - a.value);
   const current = ranked.find((t) => t.problem_type === selected) ?? null;
   const rating = data.feedback?.avg_rating ?? null;
 
@@ -148,28 +175,30 @@ function HealthReport({
         />
       </div>
 
-      <Card title="Question types by use" sub="Candidate attempts this month. Pick one to see its topics.">
-        <ul className="rank-list">
-          {ranked.map((t) => {
-            const value = t.candidates_attempted ?? 0;
-            return (
-              <li key={t.problem_type}>
-                <button
-                  type="button"
-                  className="rank-row"
-                  aria-pressed={selected === t.problem_type}
-                  onClick={() => onSelect(t.problem_type)}
-                >
-                  <span className="rank-name">{typeLabel(t.problem_type)}</span>
-                  <span className="rank-track" aria-hidden="true">
-                    <span className="rank-fill" style={{ width: `${(value / max) * 100}%` }} />
-                  </span>
-                  <span className="rank-value">{num(value)}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+      <Card title="Question types" sub="Hover a bar for every figure. Click a bar or a name to see its topics and companies.">
+        <Segmented label="Measure" value={metric} onChange={setMetric} items={[...TYPE_METRICS]} />
+        <HBars
+          label={`${TYPE_METRICS.find((m) => m.value === metric)!.label} by question type`}
+          rows={bars}
+          series={[{ key: "value", label: TYPE_METRICS.find((m) => m.value === metric)!.label, fill: SERIES[0] }]}
+          selected={current ? typeLabel(current.problem_type) : null}
+          onPick={(t) => onSelect(t.problem_type)}
+          details={(t) => (
+            <>
+              <strong>{t.name}</strong>
+              {TYPE_METRICS.map((m) => <div key={m.value}>{m.label}: {num(t[m.value])}</div>)}
+              {attempts ? <div>Share of attempts: {pct((t.candidates_attempted ?? 0) / attempts)}</div> : null}
+            </>
+          )}
+        />
+        <div className="filter-chips" role="group" aria-label="Question type">
+          {bars.map((t) => (
+            <button key={t.problem_type} type="button" className="pill pill-muted pill-button"
+                    aria-pressed={selected === t.problem_type} onClick={() => onSelect(t.problem_type)}>
+              {t.name}
+            </button>
+          ))}
+        </div>
       </Card>
 
       {current ? <TypeDetail type={current} from={from} to={to} onClose={() => onSelect(current.problem_type)} /> : null}
@@ -205,6 +234,7 @@ function TypeDetail({ type, from, to, onClose }: { type: ContentHealthType; from
 
 function Topics({ type, from, to }: { type: string; from: string; to: string }) {
   const [filter, setFilter] = useState<CoverageAction | null>(null);
+  const [metric, setMetric] = useState<TopicMetric>("attempts");
   const coverage = useApi(() => api.contentHealthCoverage(type, { from, to }), [type, from, to], {
     key: ["content-health-coverage", type, from, to],
   });
@@ -229,6 +259,8 @@ function Topics({ type, from, to }: { type: string; from: string; to: string }) 
                 </button>
               ))}
             </div>
+            <Segmented label="Topic measure" value={metric} onChange={setMetric} items={[...TOPIC_METRICS]} />
+            {rows.length ? <TopicChart rows={rows} metric={metric} /> : null}
             <DataTable<CoverageTopic>
               rows={rows}
               rowKey={(t) => t.topic}
@@ -258,6 +290,45 @@ function Topics({ type, from, to }: { type: string; from: string; to: string }) 
   );
 }
 
+function TopicChart({ rows, metric }: { rows: CoverageTopic[]; metric: TopicMetric }) {
+  const label = TOPIC_METRICS.find((m) => m.value === metric)!.label;
+  const mix = metric === "difficulty";
+  const bars = rows
+    .map((t) => ({
+      ...t,
+      name: t.topic,
+      value: metric === "difficulty" ? t.questions : t[metric] ?? 0,
+      fill: ACTION_FILL[t.action],
+      ...t.difficulty,
+    }))
+    .sort((a, b) => b.value - a.value);
+  return (
+    <HBars
+      label={`${label} by topic`}
+      rows={bars}
+      series={mix
+        ? [
+            { key: "easy", label: "Easy", fill: SERIES[2] },
+            { key: "medium", label: "Medium", fill: SERIES[1] },
+            { key: "hard", label: "Hard", fill: SERIES[0] },
+          ]
+        : [{ key: "value", label, fill: SERIES[0] }]}
+      details={(t) => (
+        <>
+          <strong>{t.topic}</strong>
+          <div>Questions: {num(t.questions)} ({num(t.active)} attempted)</div>
+          <div>Attempts: {num(t.attempts)}</div>
+          <div>Attempts per question: {num(t.att_per_q)}</div>
+          <div>Unused: {pct(t.dead_pct / 100)}</div>
+          <div>Avg health: {t.avg_health ?? "—"}</div>
+          <div>Easy / medium / hard: {t.difficulty.easy} / {t.difficulty.medium} / {t.difficulty.hard}</div>
+          <div>{ACTION_LABEL[t.action]}</div>
+        </>
+      )}
+    />
+  );
+}
+
 function Companies({ type, from, to }: { type: string; from: string; to: string }) {
   const companies = useApi(() => api.contentHealthCompanies(type, { from, to }), [type, from, to], {
     key: ["content-health-companies", type, from, to],
@@ -267,6 +338,13 @@ function Companies({ type, from, to }: { type: string; from: string; to: string 
            data={companies.data?.companies.length ? companies.data : null}
            empty={{ title: "No company data for this type in this month" }}>
       {(c) => (
+        <>
+        <HBars
+          label={`Top companies by ${c.value_label ?? "candidates"}`}
+          rows={c.companies.map((x) => ({ name: x.company, value: x.value ?? 0 }))}
+          series={[{ key: "value", label: c.value_label ?? "Candidates", fill: SERIES[0] }]}
+          details={(x) => <><strong>{x.name}</strong><div>{c.value_label ?? "Candidates"}: {num(x.value)}</div></>}
+        />
         <DataTable
           rows={c.companies.map((x, i) => ({ ...x, rank: i + 1 }))}
           rowKey={(x) => x.company}
@@ -277,6 +355,7 @@ function Companies({ type, from, to }: { type: string; from: string; to: string 
             { key: "value", header: c.value_label ?? "Candidates", numeric: true, cell: (x) => num(x.value) },
           ]}
         />
+        </>
       )}
     </Async>
   );
